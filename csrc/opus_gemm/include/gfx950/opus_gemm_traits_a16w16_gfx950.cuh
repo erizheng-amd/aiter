@@ -47,6 +47,7 @@ template<int BLOCK_SIZE_,
         bool HAS_BIAS_ = false,
         typename D_BIAS_ = void,
         bool HAS_OOB_ = true,
+        int NUM_XCD_ = 8,
         int CACHECTL_A_ = 0,
         int CACHECTL_B_ = 17,
         int SWIZZLE_W_ = 8,
@@ -118,8 +119,8 @@ struct opus_gemm_a16w16_traits_gfx950 {
     static constexpr int CACHECTL_A = CACHECTL_A_;
     static constexpr int CACHECTL_B = CACHECTL_B_;
 
-    // HipKittens XCD swizzle parameters (Algorithm 1, MI350 = 8 XCDs)
-    static constexpr int NUM_XCD = 8;
+    // HipKittens XCD swizzle parameters (Algorithm 1).
+    static constexpr int NUM_XCD = NUM_XCD_;
     static constexpr int SWIZZLE_W = SWIZZLE_W_;
     static constexpr int SWIZZLE_C = SWIZZLE_C_;
 };
@@ -265,24 +266,7 @@ struct opus_gemm_a16w16_flatmm_traits_gfx950 {
     // only defined on the device pass; host pass would see 65536 and cause
     // pfk<3 and break static_asserts.
     //
-    // All aiter a16w16 kernels are gfx950-only today. Three-layer enforcement:
-    //   1. Python: aiter/ops/opus/__init__.py calls _arch._detect_arch({"gfx950"})
-    //      at import time. On non-gfx950 the import still succeeds (so it
-    //      cannot break the surrounding `from aiter.ops.opus import *` in
-    //      aiter/__init__.py) but gemm_a16w16_opus / opus_gemm_a16w16_tune
-    //      are replaced with stubs that raise RuntimeError on call, plus a
-    //      one-shot RuntimeWarning at import. Helper is reusable for future
-    //      opus submodules with different supported sets.
-    //   2. Host:   opus_dispatch_a16w16<T> / opus_a16w16_tune_dispatch<T> in
-    //      opus_gemm.cu are arch routers built on opus_get_gfx_arch(). Only
-    //      the gfx950 branch is wired up today (delegates to
-    //      opus_dispatch_a16w16_gfx950<T>); other archs return TORCH_CHECK
-    //      fail with a 'pipeline TBD' message. Future archs are added by
-    //      extending OpusGfxArch + adding a per-arch dispatch function.
-    //   3. Device: each __global__ kernel body wraps real code in
-    //      #if defined(__gfx950__) so non-gfx950 device passes (in multi-arch
-    //      wheels like GPU_ARCHS='gfx942;gfx950') compile to an empty stub.
-    //      Combined with layer 1/2 the empty stub is unreachable at runtime.
+    // Python selects the kid; the host router then enters the gfx950 table.
     static constexpr int WG_PER_CU = WG_PER_CU_;
     static constexpr int LDS_SIZE_TOTAL = 163840;
     static constexpr int max_lds_size_per_wg = LDS_SIZE_TOTAL / WG_PER_CU_;
@@ -339,13 +323,13 @@ struct opus_gemm_flatmm_kargs_gfx950 {
 // ============================================================================
 //
 // 7 template parameters match opus_gemm_a16w16_flatmm_traits_gfx950, with
-// additional static_assert D_C=float (splitk main kernel writes fp32
+// additional static_assert D_WS=float (splitk main kernel writes fp32
 // partial sums to workspace). Ported from
 // gcnasm/opus_fmm/flatmm_a16w16_4wave_wasp_splitk.cc lines 34-143.
 
 template<int BLOCK_SIZE_,   // workgroup size (locked to 256)
         typename BLOCK_,    // opus::seq<B_M, B_N, B_K>
-        typename DTYPE_,    // opus::tuple<D_A, D_B, D_C, D_ACC, D_BIAS>, D_C MUST be float
+        typename DTYPE_,    // opus::tuple<D_A, D_B, D_WS, D_ACC, D_BIAS>, D_WS MUST be float
         typename VEC_,      // opus::seq<VEC_A, VEC_B, VEC_C>
         typename MFMA_,     // opus::seq<W_M, W_N, W_K>
         int WG_PER_CU_,
@@ -364,13 +348,13 @@ struct opus_flatmm_splitk_traits_gfx950 {
 
     using D_A    = opus::tuple_element_t<0, DTYPE>;
     using D_B    = opus::tuple_element_t<1, DTYPE>;
-    using D_C    = opus::tuple_element_t<2, DTYPE>;
+    using D_WS   = opus::tuple_element_t<2, DTYPE>;
     using D_ACC  = opus::tuple_element_t<3, DTYPE>;
     using D_BIAS = opus::tuple_element_t<4, DTYPE>;
 
     // Split-K writes fp32 partial sums; reduce kernel later casts to bf16.
-    static_assert(std::is_same_v<D_C, float>,
-                  "splitk kernel requires D_C = float for fp32 workspace");
+    static_assert(std::is_same_v<D_WS, float>,
+                  "splitk kernel requires D_WS = float for fp32 workspace");
 
     // Warp-specialized 4-wave layout: 2 producer + 2 consumer. T_K=1 locked.
     static constexpr int T_M = 2;
@@ -456,7 +440,7 @@ struct opus_flatmm_splitk_traits_gfx950 {
 // the split-barrier traits. Other (cachectl_a, cachectl_b) combos are
 // exposed as separate KIDs by the tuner.
 //
-// NUM_XCD is fixed to 8 (gfx950 = MI350); the swizzle is hard-wired to
+// The swizzle is hard-wired to
 // N-fast inside the persistent pipeline body and does NOT take SWIZZLE_W/C
 // parameters (those belong to the HipKittens split-barrier swizzle, which
 // is a different, orthogonal optimization).
@@ -468,7 +452,8 @@ template<int BLOCK_SIZE_,
         typename WAVE_,
         bool HAS_OOB_ = true,
         int CACHECTL_A_ = 0,
-        int CACHECTL_B_ = 17>
+        int CACHECTL_B_ = 17,
+        int NUM_XCD_ = 8>
 struct opus_gemm_a16w16_persistent_traits_gfx950 {
     using BLOCK = opus::remove_cvref_t<BLOCK_>;
     using DTYPE = opus::remove_cvref_t<DTYPE_>;
@@ -532,9 +517,9 @@ struct opus_gemm_a16w16_persistent_traits_gfx950 {
     static constexpr int CACHECTL_A = CACHECTL_A_;
     static constexpr int CACHECTL_B = CACHECTL_B_;
 
-    // MI350 = 8 XCDs. Persistent swizzle uses N-fast within each XCD
+    // Persistent swizzle uses N-fast within each XCD
     // (see kargs.num_tiles_n / kargs.m_grp_per_xcd).
-    static constexpr int NUM_XCD = 8;
+    static constexpr int NUM_XCD = NUM_XCD_;
 };
 
 #ifndef OPUS_GEMM_PERSISTENT_KARGS_GFX950_DEFINED
@@ -585,22 +570,11 @@ struct opus_gemm_persistent_kargs_gfx950 {
 };
 #endif
 
-#ifndef OPUS_GEMM_SPLITK_WS_HANDLE_DEFINED
-#define OPUS_GEMM_SPLITK_WS_HANDLE_DEFINED
-// Indirection slot for the split-K fp32 workspace pointer. Captured HIP
-// graphs hold the slot address (stable), not the workspace ptr, so a
-// post-capture grow + hipFree of the old buffer doesn't dangle the graph.
-struct opus_splitk_ws_handle {
-    void*         ptr;    // current backing workspace; null until first grow
-    unsigned long bytes;  // current capacity in bytes
-};
-#endif
-
 #ifndef OPUS_GEMM_FLATMM_SPLITK_KARGS_DEFINED
 #define OPUS_GEMM_FLATMM_SPLITK_KARGS_DEFINED
 // Kernel arguments for the a16w16 flatmm split-K pipeline.
 //
-// Main kernel writes fp32 partial results to *ws_handle->ptr, laid out as
+// Main kernel writes fp32 partial results to ptr_ws, laid out as
 // [split_k, B, padded_M, padded_N] (tile-aligned, no per-thread pred on
 // store). Reduce kernel consumes it and writes C[B, M, N].
 //
@@ -608,7 +582,7 @@ struct opus_splitk_ws_handle {
 struct opus_gemm_flatmm_splitk_kargs_gfx950 {
     const void* __restrict__ ptr_a;         // bf16 [B, M, K]
     const void* __restrict__ ptr_b;         // bf16 [B, N, K] (pre-transposed)
-    const opus_splitk_ws_handle* __restrict__ ws_handle; // deref at kernel entry
+    void*       __restrict__ ptr_ws;        // D_WS [split_k, B, padded_M, padded_N]
     void*       __restrict__ ptr_c;         // bf16 [B, M, N] (filled by reduce kernel)
     // bias is consumed only by the reduce kernel (main kernel ignores it).
     // ptr_bias = nullptr when HAS_BIAS=false; dtype matches D_BIAS (== D_C
@@ -643,7 +617,8 @@ struct opus_gemm_flatmm_splitk_kargs_gfx950 {
 // Locked geometry, derived in the kernel itself:
 //   * T_M = 2, T_N = 4, T_K = 1  -> 8 waves / WG -> BLOCK_SIZE = 8 * 64 = 512.
 //   * W_M = 16, W_N = 16, W_K = 32 (MFMA 16x16x32 BF16).
-//   * VEC_A = VEC_B = VEC_C = 8.
+//   * VEC_A = VEC_B = VEC_C = 8 logical elements.  The pipeline splits an
+//     FP32 logical C vector into 4-element physical stores.
 //
 // Constraints (mirror the kernel-internal static_asserts in
 // gemm_a16w16_mono_tile_kernel_template.hpp; static_asserts here surface
@@ -787,3 +762,131 @@ struct opus_gemm_mono_tile_kargs_gfx950 {
     int stride_c_batch;
 };
 #endif
+
+// ============================================================================
+// 4-wave pinned-register pipeline: opus_gemm_pipeline_a16w16_4wave_gfx950.cuh
+// ============================================================================
+//
+// C[b] = A[b] * B[b]^T for all four storage layouts of A [M, K] and B [N, K]:
+//   A_T = false: A stored [M, K] (K contiguous)   A_T = true: A stored [K, M] (M contiguous)
+//   B_T = false: B stored [N, K] (K contiguous)   B_T = true: B stored [K, N] (N contiguous)
+// i.e. (A_T, B_T) = (0, 0) NT, (0, 1) NN, (1, 0) TT, (1, 1) TN in BLAS terms of C = A x B.
+//
+// 4 waves (2 x 2), tile B_M x B_N x 64 with B_M, B_N in {64, 128, 256}; each wave owns
+// E_M x E_N 16x16 fragments in each of the 4 (half M) x (half N) quadrants; MFMA 16x16x32 bf16.
+// A / B operands and C are pinned to fixed AGPR / VGPR ranges ([[clang::amdgpu_pin_agpr]]),
+// which needs the AGPR-pinning toolchain; the device code is built offline (gen_co).
+//
+// Output C is bf16, or (C_ACC) fp32 and accumulated: C += the fp32 sums, without the rounding to bf16
+// (a weight gradient added into an fp32 main_grad; every element is read and written once; into a
+// zeroed C it is the plain fp32 output). SPLITK: the kernel writes fp32 partial sums into the workspace and
+// splitk_reduce_kernel (splitk_reduce_gfx950.cuh) sums them into C and adds the optional bias
+// (a bias is only supported through split-K kids, as for the other gfx950 a16w16 families).
+// Requirements: K % 64 == 0, K / 64 >= 2 per split; leading dimensions (stride_a / stride_b)
+// multiples of 8 elements (16-byte rows). M and N are arbitrary (OOB reads return 0, C stores
+// are masked). Strides are in elements.
+template<int B_M_, int B_N_,
+         bool A_T_, bool B_T_,
+         bool SPLITK_ = false,
+         bool C_ACC_ = false>
+struct opus_gemm_a16w16_4wave_traits_gfx950 {
+    static_assert(!(SPLITK_ && C_ACC_), "the split-K reduce writes C (bf16)");
+    using D_A = opus::bf16_t;
+    using D_B = opus::bf16_t;
+    using D_C = std::conditional_t<C_ACC_, opus::fp32_t, opus::bf16_t>;
+    using D_ACC = opus::fp32_t;
+    static constexpr bool A_T = A_T_;
+    static constexpr bool B_T = B_T_;
+    static constexpr bool SPLITK = SPLITK_;
+    static constexpr bool C_ACC = C_ACC_;
+    // launch_bounds hint: 1 lets the pinned operands / C use the whole AGPR file; the occupancy then
+    // follows the real register / LDS use (small tiles still get 2-3 workgroups per CU).
+    static constexpr int WG_PER_CU = 1;
+    // Written by the kernel: C itself, or (SPLITK) fp32 partial sums into the workspace.
+    using D_OUT = std::conditional_t<SPLITK, opus::fp32_t, D_C>;
+
+    static constexpr int BLOCK_SIZE = 256;
+    static constexpr int WARP_SIZE = 64;
+    static constexpr int NUM_WAVES = BLOCK_SIZE / WARP_SIZE;              // 4
+
+    static constexpr int B_M = B_M_;
+    static constexpr int B_N = B_N_;
+    static constexpr int B_K = 64;                                        // bf16 elements (128 bytes: one LDS row)
+
+    static constexpr int T_M = 2;
+    static constexpr int T_N = 2;
+    static constexpr int T_K = 1;
+    static_assert(NUM_WAVES == T_M * T_N * T_K);
+
+    static constexpr int W_M = 16;
+    static constexpr int W_N = 16;
+    static constexpr int W_K = 32;                                        // 16x16x32 bf16 MFMA
+
+    static constexpr int HALF_B_M = B_M / 2;
+    static constexpr int HALF_B_N = B_N / 2;
+    static constexpr int E_M = HALF_B_M / (W_M * T_M);                    // 1, 2, 4
+    static constexpr int E_N = HALF_B_N / (W_N * T_N);
+    static_assert(E_M >= 1 && E_N >= 1 && E_M <= 4 && E_N <= 4 && (E_M & (E_M - 1)) == 0 && (E_N & (E_N - 1)) == 0
+                  && HALF_B_M == 32 * E_M && HALF_B_N == 32 * E_N, "tile = 2 halves x 2 waves x E x 16, E in {1, 2, 4}");
+
+    // Copies are 16 bytes per lane (buffer_load ... lds); one wave issue = 1 KB. Sizes below are in elements.
+    static constexpr int VEC_A = 8;                                       // bf16 elements (16 bytes per lane)
+    static constexpr int VEC_B = 8;
+    static constexpr int VEC_TR = 4;                                      // ds_read_b64_tr_b16: 4 bf16 per lane
+    // K steps (16x16x32 MFMAs) per K tile: B_K / W_K.
+    static constexpr int E_C = 2;
+    static constexpr int VEC_C = 4;
+
+    static constexpr int smem_padding = 0;
+    static constexpr int smem_linear_wave_a = WARP_SIZE * VEC_A;          // 512 bf16 = 1 KB chunk
+    static constexpr int smem_linear_wave_b = WARP_SIZE * VEC_B;
+    static constexpr int smem_sub_a = smem_linear_wave_a / B_K;           // 8 rows per chunk
+    static constexpr int smem_sub_b = smem_linear_wave_b / B_K;
+    static constexpr int smem_m_rep = HALF_B_M / smem_sub_a;
+    static constexpr int smem_n_rep = HALF_B_N / smem_sub_b;
+    // buffer_load ... lds per wave per half tile per K tile (both layouts move HALF x B_K).
+    static constexpr int a_buffer_load_insts = HALF_B_M * B_K / (BLOCK_SIZE * VEC_A);   // E_M
+    static constexpr int b_buffer_load_insts = HALF_B_N * B_K / (BLOCK_SIZE * VEC_B);   // E_N
+
+    // LDS: 2 stages x 2 halves of A and B; the C staging of the epilogue reuses it. C is staged as one
+    // D_OUT image of the tile (rows padded by 8 elements) when it fits, else (256 x 256 split-K fp32) quadrant by
+    // quadrant in 2 alternating regions of HALF_B_M x (HALF_B_N + 8).
+    static constexpr int SMEM_A_BYTES = smem_m_rep * (smem_linear_wave_a + smem_padding) * 4 * static_cast<int>(sizeof(D_A));
+    static constexpr int SMEM_B_BYTES = smem_n_rep * (smem_linear_wave_b + smem_padding) * 4 * static_cast<int>(sizeof(D_B));
+    static constexpr int C_IMAGE_BYTES = B_M * (B_N + 8) * static_cast<int>(sizeof(D_OUT));
+    static constexpr bool C_STAGE_FULL = C_IMAGE_BYTES <= 163840;
+    static constexpr int C_STAGE_BYTES = C_STAGE_FULL ? C_IMAGE_BYTES : 2 * HALF_B_M * (HALF_B_N + 8) * static_cast<int>(sizeof(D_OUT));
+    static constexpr int LDS_BYTES = (SMEM_A_BYTES + SMEM_B_BYTES) > C_STAGE_BYTES ? (SMEM_A_BYTES + SMEM_B_BYTES) : C_STAGE_BYTES;
+    static_assert(LDS_BYTES <= 163840);
+
+    // Schedule: LDS reads per half-operand (2 per K-contiguous operand, 4 per TR16 one), at most CAP per MFMA pair.
+    static constexpr int SCHED_C00CAP = 2;
+    static constexpr int SCHED_C01CAP = 1;
+    static constexpr int SCHED_C11CAP = 1;
+};
+
+// Kernel arguments of the 4-wave pipeline (all strides in elements).
+//   ptr_a : bf16 [batch][M][K] (A_T: [batch][K][M]), row pitch stride_a, batch pitch stride_a_batch
+//   ptr_b : bf16 [batch][N][K] (B_T: [batch][K][N]), row pitch stride_b, batch pitch stride_b_batch
+//   ptr_c : bf16 [batch][M][N], row pitch stride_c, batch pitch stride_c_batch
+//   ptr_ws, split_k, stride_ws*: fp32 [split_k][batch][padded_M][padded_N] partial sums (SPLITK);
+//           the layout of splitk_reduce_gfx950.cuh (padded_* = round up to the tile)
+struct opus_gemm_a16w16_4wave_kargs_gfx950 {
+    const void* __restrict__ ptr_a;
+    const void* __restrict__ ptr_b;
+    void* __restrict__ ptr_c;
+    void* __restrict__ ptr_ws;
+    int m;
+    int n;
+    int k;
+    int batch;
+    int split_k;
+    int stride_a;
+    int stride_b;
+    int stride_c;
+    int stride_ws;
+    int stride_a_batch;
+    int stride_b_batch;
+    int stride_c_batch;
+    int stride_ws_batch;
+};

@@ -1,14 +1,79 @@
 """Shared utilities for gfx1250 GEMM kernels (fp16 / mxfp4 / mxfp8)."""
 
+import os
 from collections import namedtuple
 
 import flydsl.expr as fx
 from flydsl._mlir import ir
 from flydsl._mlir.dialects import llvm as llvm_dialect
-from flydsl.expr import arith, gpu, rocdl
-from flydsl.expr.arith import _to_raw as _raw
+from flydsl.expr import as_ir_value, gpu, range_constexpr, rocdl
 from flydsl.expr.rocdl import cluster, tdm_ops
 from flydsl.expr.typing import T
+
+from .act import sigmoid_f32
+from .kernels_common import LOG2E
+
+
+def get_flush_lds_size(num_waves: int) -> int:
+    """Return scratch bytes for flush_lds_store, with a private dword per wave."""
+    FLUSH_LANES = 5
+    BANKS = 64
+    DWORD_BYTES = 4
+    STRIDE_BYTES = BANKS * DWORD_BYTES
+    ALIGNMENT = 16
+    assert 1 <= num_waves <= BANKS
+    size = (FLUSH_LANES - 1) * STRIDE_BYTES + num_waves * DWORD_BYTES
+    return (size + ALIGNMENT - 1) // ALIGNMENT * ALIGNMENT
+
+
+def flush_lds_store(flush_addr):
+    """Flush gfx1250 wave32 LDS stores before a subsequent TDM store.
+
+    Working hypothesis: DS loads may see pending stores through forwarding,
+    while TDM may not share that path and can observe stale LDS data. This is
+    not yet a confirmed hardware explanation for the concurrent replay failure.
+
+    Call convergently after the payload stores and before the workgroup barrier
+    handing LDS to TDM. This does not replace cross-wave synchronization.
+
+    Args:
+        flush_addr: Uniform LDS byte address, aligned to four bytes. The caller
+            must reserve five unused dwords at offsets 0, 256, 512, 768, 1024,
+            disjoint from live data and every other wave's scratch addresses.
+
+    """
+    # TODO: Record the first verified compiler fix version; none exists yet.
+    _FLYDSL_LDS_STORE_FIX_VERSION = None
+    FLUSH_LANES = 5
+    STRIDE_BYTES = 64 * 4
+    # No stable FlyDSL API expresses this hardware workaround: five deliberately
+    # bank-conflicting stores followed by a read and drain. Keep EXEC changes
+    # and the DS sequence in one asm, with memory ordering visible to LLVM.
+    # EXEC is restored inside the asm, so it is not an outgoing clobber.
+    # LLVM cannot insert waits within inline asm: address dependencies need
+    # explicit ALU waits, including in expert scheduling mode.
+    llvm_dialect.InlineAsmOp(
+        res=ir.Type.parse("!llvm.struct<(i32, i32, i32)>"),
+        operands_=[as_ir_value(fx.Int32(flush_addr))],
+        asm_string=(
+            "s_mov_b32 $0, exec_lo\n"
+            f"s_mov_b32 exec_lo, 0x{(1 << FLUSH_LANES) - 1:x}\n"
+            "v_mbcnt_lo_u32_b32 $1, -1, 0\n"
+            "s_wait_alu depctr_va_vdst(0)\n"
+            f"v_lshlrev_b32 $1, {STRIDE_BYTES.bit_length() - 1}, $1\n"
+            "s_wait_alu depctr_va_vdst(0)\n"
+            "v_add_nc_u32 $1, $3, $1\n"
+            "v_mov_b32 $2, 0\n"
+            "s_wait_alu depctr_va_vdst(0)\n"
+            "ds_store_b32 $1, $2\n"
+            "ds_load_b32 $2, $1\n"
+            "s_mov_b32 exec_lo, $0\n"
+            "s_wait_dscnt 0"
+        ),
+        constraints="=&s,=&v,=&v,s,~{memory}",
+        has_side_effects=True,
+        is_align_stack=False,
+    )
 
 
 def make_lds_copy_ops(bits):
@@ -30,15 +95,42 @@ def make_lds_copy_ops(bits):
 
     def load(lds_base_idx, byte_offset):
         rmem = fx.make_rmem_tensor(layout, fx.Int32)
-        fx.copy_atom_call(atom, _view(lds_base_idx, byte_offset), rmem)
+        fx.copy(atom, _view(lds_base_idx, byte_offset), rmem)
         return rmem.load()
 
     def store(lds_base_idx, byte_offset, data):
         rmem = fx.make_rmem_tensor(layout, fx.Int32)
         rmem.store(data)
-        fx.copy_atom_call(atom, rmem, _view(lds_base_idx, byte_offset))
+        fx.copy(atom, rmem, _view(lds_base_idx, byte_offset))
 
     return load, store
+
+
+def make_gemm_grid(
+    M,
+    N,
+    tile_m,
+    tile_n,
+    cluster_m,
+    *,
+    split_k=1,
+    persistent_n_tiles=1,
+    fused_splitk=False,
+):
+    """Pad M to whole clusters and split long grids without duplicating tiles.
+
+    Fused split-K reserves grid.z for the K splits of one tile. Other grids
+    may put exact chunks of M there, keeping grid.x in whole cluster rows.
+    """
+    rows = fx.ceildiv(M, tile_m)
+    rows = fx.ceildiv(fx.max(rows, 1), cluster_m) * cluster_m
+    run = rows
+    if not fused_splitk:
+        divisor = rows & -rows
+        capped = fx.min(divisor, 32)
+        fits = (capped % cluster_m) == 0
+        run = ((rows > 32) & (divisor >= 8) & fits).select(capped, rows)
+    return run, fx.ceildiv(N, tile_n) // persistent_n_tiles, (rows // run) * split_k
 
 
 def make_sgpr_opaque(val_i32):
@@ -54,8 +146,8 @@ def make_sgpr_opaque(val_i32):
     Emits no instruction.
     """
     op = llvm_dialect.InlineAsmOp(
-        res=ir.IntegerType.get_signless(32),
-        operands_=[_raw(val_i32)],
+        res=T.i32,
+        operands_=[as_ir_value(val_i32)],
         asm_string="",
         constraints="=s,s",
         has_side_effects=False,
@@ -64,37 +156,98 @@ def make_sgpr_opaque(val_i32):
     return op.res
 
 
-def _raw_lds_ptr(lds_base_idx, byte_offset):
-    """Materialize an LLVM LDS pointer from a pre-extracted byte base."""
-    from flydsl._mlir.dialects import llvm as _llvm
-    from flydsl.expr.arith import ArithValue as _AV
+#: Kernels call prefetch_kernel_code at entry and add ``_ipf`` to their name.
+INST_PREFETCH = os.environ.get("AITER_FLYDSL_INST_PREFETCH", "1") == "1"
+# One s_prefetch_inst covers at most 32 lines of 128 B. The instruction cache is 64 KB, so only the head of a
+# kernel larger than the cap is prefetched.
+KERNEL_PREFETCH_MAX_BYTES = 56 * 1024
+_PREFETCH_CHUNK_SHIFT = 12
+_HWREG_MODE_SCALAR_PREFETCH_EN = 1 | (24 << 6)  # hwreg(HW_REG_MODE, 24, 1)
 
-    if not isinstance(_raw(byte_offset).type, ir.IndexType):
-        byte_offset = arith.index_cast(T.index, byte_offset)
-    lds_ptr_ty = ir.Type.parse("!llvm.ptr<3>")
-    total_byte = _AV(lds_base_idx) + byte_offset
-    addr_i32 = _raw(arith.index_cast(T.i32, total_byte))
-    return _llvm.inttoptr(lds_ptr_ty, addr_i32)
+
+def _kernel_code_span(func_index):
+    """(entry address, code bytes up to the end of the function).
+
+    FlyDSL has no s_getpc or code-size query; only the assembler knows where the function ends,
+    as .Lfunc_end<position of the function in its module>.
+    """
+
+    def asm(res, text, constraints="=s"):
+        return llvm_dialect.InlineAsmOp(
+            res=res,
+            operands_=[],
+            asm_string=text,
+            constraints=constraints,
+            has_side_effects=True,
+            is_align_stack=False,
+        ).res
+
+    label = f".Lkprefetch{func_index}"
+    pc = asm(T.i64, f"{label}:\ns_getpc_b64 $0")  # the address after the label
+    size = asm(T.i32, f"s_mov_b32 $0, .Lfunc_end{func_index}-{label}")
+    return fx.Int64(pc) - 4, fx.Int32(size)
+
+
+def prefetch_kernel_code(num_waves, func_index=0):
+    """Prefetch this kernel's code into the instruction cache; each wave takes every num_waves-th 4 KiB.
+
+    Code that another large kernel evicted from the CU is otherwise refetched line by line in the prologue and
+    epilogue. s_prefetch_inst is a no-op unless MODE.SCALAR_PREFETCH_EN is set, and a wave only starts with it set
+    if it is the first of its program on the WGP, so set it first.
+
+    ``func_index`` is the kernel's position among the functions of its module, in definition order.
+    """
+    # FlyDSL has no s_setreg or s_prefetch_inst wrapper, so these are the LLVM intrinsics.
+    mode_en = fx.Int32(_HWREG_MODE_SCALAR_PREFETCH_EN).ir_value()
+    llvm_dialect.call_intrinsic(
+        None, "llvm.amdgcn.s.setreg", [mode_en, fx.Int32(1).ir_value()], [], []
+    )
+    start, size = _kernel_code_span(func_index)
+    cap = fx.Int32(KERNEL_PREFETCH_MAX_BYTES)
+    span = (size < cap).select(size, cap)
+    last_line = ((span - 1) >> 7) << 7
+    wave = fx.Int32(rocdl.wave_id())
+    chunks = KERNEL_PREFETCH_MAX_BYTES >> _PREFETCH_CHUNK_SHIFT
+    for i in range_constexpr(-(-chunks // num_waves)):
+        off = (fx.Int32(i * num_waves) + wave) << _PREFETCH_CHUNK_SHIFT
+        off = (off < last_line).select(
+            off, last_line
+        )  # chunks past the end repeat the last line
+        lines = (span - off + 127) >> 7
+        lines = (lines < 32).select(lines, fx.Int32(32)) - 1
+        ptr = llvm_dialect.IntToPtrOp(
+            llvm_dialect.PointerType.get(address_space=1),
+            (start + fx.Int64(off)).ir_value(),
+        ).result
+        llvm_dialect.call_intrinsic(
+            None, "llvm.amdgcn.s.prefetch.inst.p1", [ptr, lines.ir_value()], [], []
+        )
+
+
+def _lds_ptr(lds_base_idx, byte_offset, element_type, alignment):
+    """Materialize an aligned LDS pointer from a pre-extracted byte base."""
+    lds_ptr_ty = fx.PointerType.get(element_type, fx.AddressSpace.Shared, alignment)
+    total_byte = fx.Int32(lds_base_idx) + fx.Int32(byte_offset)
+    return fx.inttoptr(lds_ptr_ty, total_byte)
 
 
 def lds_load_b128_raw(lds_base_idx, byte_offset):
-    """Load 16 bytes from LDS using a pre-extracted base index (raw LLVM)."""
-    ptr_val = _raw_lds_ptr(lds_base_idx, byte_offset)
-    return llvm_dialect.load(
-        ir.VectorType.get([4], ir.IntegerType.get_signless(32)), ptr_val
-    )
+    """Load 16 bytes from LDS using a pre-extracted byte base."""
+    vec_type = fx.Vector.make_type(4, fx.Int32)
+    ptr_val = _lds_ptr(lds_base_idx, byte_offset, fx.Int32.ir_type, 16)
+    return as_ir_value(fx.ptr_load(ptr_val, result_type=vec_type))
 
 
 def lds_load_b32_raw(lds_base_idx, byte_offset):
     """Load 4 bytes from LDS as ``i32`` using a pre-extracted base index."""
-    ptr_val = _raw_lds_ptr(lds_base_idx, byte_offset)
-    return llvm_dialect.load(ir.IntegerType.get_signless(32), ptr_val)
+    ptr_val = _lds_ptr(lds_base_idx, byte_offset, fx.Int32.ir_type, 4)
+    return as_ir_value(fx.ptr_load(ptr_val))
 
 
 def lds_store_b128_raw(lds_base_idx, byte_offset, data):
-    """Store 16 bytes to LDS using a pre-extracted base index (raw LLVM)."""
-    ptr_val = _raw_lds_ptr(lds_base_idx, byte_offset)
-    llvm_dialect.store(_raw(data), ptr_val)
+    """Store 16 bytes to LDS using a pre-extracted byte base."""
+    ptr_val = _lds_ptr(lds_base_idx, byte_offset, fx.Int32.ir_type, 16)
+    fx.ptr_store(as_ir_value(data), ptr_val)
 
 
 def workgroup_barrier(use_cluster=False):
@@ -137,41 +290,39 @@ def pipeline_fence_wait(use_cluster=False):
         cluster.cluster_wait()
 
 
-import math as _math
-
-LOG2E = _math.log2(_math.e)
-
-
 def fmin_f32(a, b):
     """Scalar f32 min (maps to v_min_num_f32)."""
-    import flydsl.expr as _fx
-
-    return _fx.Float32(arith.minnumf(_raw(a), _raw(b)))
+    return fx.minnumf(fx.Float32(a), fx.Float32(b))
 
 
 def fclamp_f32(x, lo, hi):
     """Scalar f32 clamp via v_med3_num_f32."""
-    import flydsl.expr as _fx
+    return fx.Float32(
+        rocdl.fmed3(T.f32, as_ir_value(x), as_ir_value(lo), as_ir_value(hi))
+    )
 
-    return _fx.Float32(rocdl.fmed3(T.f32, _raw(x), _raw(lo), _raw(hi)))
+
+def _fma_f32(a, b, c):
+    """Evaluate ``a * b + c`` as one fused f32 operation."""
+    return fx.Float32(fx.fma(fx.Float32(a), fx.Float32(b), fx.Float32(c)))
 
 
 def fused_silu_swiglu_elem(g, u, *, swiglu, limit_f32, neg_limit_f32):
-    """One (gate, up) pair -> fused silu or swiglu scalar (gpt-oss clamp)."""
-    import flydsl.expr as _fx
+    """One (gate, up) pair -> fused silu or swiglu scalar (gpt-oss clamp).
 
-    _one = _fx.Float32(1.0)
+    Uses v_tanh_f32 (1 TRANS op) instead of exp2+rcp (2 TRANS ops):
+        sigmoid(x) = 0.5*(1 + tanh(x/2))
+    """
+    _one = fx.Float32(1.0)
+    _half = fx.Float32(0.5)
     g = fmin_f32(g, limit_f32)
     u = fclamp_f32(u, neg_limit_f32, limit_f32)
+    half_gate = g * _half
     if swiglu:
-        nlog2e = _fx.Float32(-1.702 * LOG2E)
-        exp_val = _fx.Float32(rocdl.exp2(T.f32, _raw(g * nlog2e)))
-        sig = _fx.Float32(rocdl.rcp(T.f32, _one + exp_val))
-        return g * sig * (u + _one)
-    nlog2e = _fx.Float32(-LOG2E)
-    exp_val = _fx.Float32(rocdl.exp2(T.f32, _raw(g * nlog2e)))
-    sig = _fx.Float32(rocdl.rcp(T.f32, _one + exp_val))
-    return g * sig * u
+        th = fx.Float32(rocdl.tanh(T.f32, as_ir_value(half_gate * fx.Float32(1.702))))
+        return _fma_f32(half_gate, th, half_gate) * (u + _one)
+    th = fx.Float32(rocdl.tanh(T.f32, as_ir_value(half_gate)))
+    return _fma_f32(half_gate, th, half_gate) * u
 
 
 def _tanh_f32(x, tanh_mul):
@@ -183,12 +334,10 @@ def _tanh_f32(x, tanh_mul):
     drives exp2 to +inf and rcp(+inf) to 0 (-> -1), a large negative one drives
     exp2 to 0 (-> +1), so no |x| fixup or sign select is needed.
     """
-    import flydsl.expr as _fx
-
-    _one = _fx.Float32(1.0)
-    _two = _fx.Float32(2.0)
-    exp_val = _fx.Float32(rocdl.exp2(T.f32, _raw(x * tanh_mul)))
-    rcp_val = _fx.Float32(rocdl.rcp(T.f32, _one + exp_val))
+    _one = fx.Float32(1.0)
+    _two = fx.Float32(2.0)
+    exp_val = fx.Float32(rocdl.exp2(T.f32, as_ir_value(x * tanh_mul)))
+    rcp_val = fx.Float32(rocdl.rcp(T.f32, _one + exp_val))
     return _two * rcp_val - _one
 
 
@@ -208,14 +357,13 @@ def situv2_consts(beta, linear_beta):
 
     Hoisting keeps the inner loop at 3 exp2 + 3 rcp per element.
     """
-    import flydsl.expr as _fx
-
-    neg_two_log2e = _fx.Float32(-2.0 * LOG2E)
+    neg_two_log2e = fx.Float32(-2.0 * LOG2E)
     return SituV2Consts(
         beta=beta,
-        gate_tanh_mul=neg_two_log2e * _fx.Float32(rocdl.rcp(T.f32, _raw(beta))),
+        gate_tanh_mul=neg_two_log2e * fx.Float32(rocdl.rcp(T.f32, as_ir_value(beta))),
         linear_beta=linear_beta,
-        up_tanh_mul=neg_two_log2e * _fx.Float32(rocdl.rcp(T.f32, _raw(linear_beta))),
+        up_tanh_mul=neg_two_log2e
+        * fx.Float32(rocdl.rcp(T.f32, as_ir_value(linear_beta))),
     )
 
 
@@ -227,12 +375,7 @@ def fused_situv2_elem(g, u, *, consts):
     ``consts`` comes from situv2_consts(). No clamp: SiTUv2 is bounded by
     construction, so the swiglu limit does not apply.
     """
-    import flydsl.expr as _fx
-
-    _one = _fx.Float32(1.0)
-    nlog2e = _fx.Float32(-LOG2E)
-    exp_val = _fx.Float32(rocdl.exp2(T.f32, _raw(g * nlog2e)))
-    sig = _fx.Float32(rocdl.rcp(T.f32, _one + exp_val))
+    sig = sigmoid_f32(g)
     gate_act = consts.beta * _tanh_f32(g, consts.gate_tanh_mul) * sig
     up_act = consts.linear_beta * _tanh_f32(u, consts.up_tanh_mul)
     return gate_act * up_act
@@ -254,11 +397,9 @@ def batched_situv2(pairs, *, consts, range_constexpr):
     Returns:
         list of activated f32 values, same length as *pairs*.
     """
-    import flydsl.expr as _fx
-
-    _one = _fx.Float32(1.0)
-    _two = _fx.Float32(2.0)
-    nlog2e = _fx.Float32(-LOG2E)
+    _one = fx.Float32(1.0)
+    _two = fx.Float32(2.0)
+    nlog2e = fx.Float32(-LOG2E)
     N = len(pairs)
     # Stage 1: all exp2 arguments, then all exp2.
     args = []
@@ -270,7 +411,7 @@ def batched_situv2(pairs, *, consts, range_constexpr):
     rocdl.sched_barrier(0)
     exp_vals = []
     for i in range_constexpr(3 * N):
-        exp_vals.append(_fx.Float32(rocdl.exp2(T.f32, _raw(args[i]))))
+        exp_vals.append(fx.Float32(rocdl.exp2(T.f32, as_ir_value(args[i]))))
     # Stage 2a: 1 + exp
     rocdl.sched_barrier(0)
     sum_vals = []
@@ -280,7 +421,7 @@ def batched_situv2(pairs, *, consts, range_constexpr):
     rocdl.sched_barrier(0)
     rcp_vals = []
     for i in range_constexpr(3 * N):
-        rcp_vals.append(_fx.Float32(rocdl.rcp(T.f32, sum_vals[i])))
+        rcp_vals.append(fx.Float32(rocdl.rcp(T.f32, sum_vals[i])))
     # Stage 3: sigmoid / tanh assembly and the final product.
     rocdl.sched_barrier(0)
     results = []
@@ -294,7 +435,15 @@ def batched_situv2(pairs, *, consts, range_constexpr):
 
 
 def batched_silu_swiglu(pairs, *, swiglu, limit_f32, neg_limit_f32, range_constexpr):
-    """Batched silu/swiglu with pipelined exp2/rcp for better TRANS utilisation.
+    """Batched silu/swiglu with pipelined tanh for better TRANS utilisation.
+
+    Uses v_tanh_f32 (1 TRANS op) instead of exp2+rcp (2 TRANS ops):
+        sigmoid(x) = 0.5*(1 + tanh(x/2))
+
+    Tanh is issued in groups of CHUNK; after each group a sched_barrier
+    lets the compiler interleave the previous group's VALU consumers
+    (add-one, mul-half, final products) with the next group's TRANS
+    latency, avoiding a long TRANS-only stall.
 
     Args:
         pairs: list of (gate, up) f32 value pairs.
@@ -305,40 +454,48 @@ def batched_silu_swiglu(pairs, *, swiglu, limit_f32, neg_limit_f32, range_conste
     Returns:
         list of activated f32 values, same length as *pairs*.
     """
-    import flydsl.expr as _fx
-
-    _one = _fx.Float32(1.0)
-    nlog2e = _fx.Float32((-1.702 * LOG2E) if swiglu else (-LOG2E))
+    _one = fx.Float32(1.0)
+    _half = fx.Float32(0.5)
+    _half_scale = fx.Float32((1.702 * 0.5) if swiglu else 0.5)
     N = len(pairs)
-    # Stage 1: clamp + exp2
-    gs, us, exp_vals = [], [], []
+    CHUNK = 4
+    # Stage 1: clamp all pairs
+    gs, us = [], []
     for i in range_constexpr(N):
         g = fmin_f32(pairs[i][0], limit_f32)
         u = fclamp_f32(pairs[i][1], neg_limit_f32, limit_f32)
         gs.append(g)
         us.append(u)
     rocdl.sched_barrier(0)
-    for i in range_constexpr(N):
-        exp_val = _fx.Float32(rocdl.exp2(T.f32, _raw(gs[i] * nlog2e)))
-        exp_vals.append(exp_val)
-    # Stage 2a: add 1+exp
-    rocdl.sched_barrier(0)
-    sum_vals = []
-    for i in range_constexpr(N):
-        sum_vals.append(_one + exp_vals[i])
-    # Stage 2b: rcp
-    rocdl.sched_barrier(0)
-    rcp_vals = []
-    for i in range_constexpr(N):
-        rcp_vals.append(_fx.Float32(rocdl.rcp(T.f32, sum_vals[i])))
-    # Stage 3: final mul
-    rocdl.sched_barrier(0)
-    results = []
-    for i in range_constexpr(N):
+    # Stage 2+3 interleaved: issue CHUNK tanh, then consume previous CHUNK.
+    tanh_vals = [None] * N
+    results = [None] * N
+    n_chunks = (N + CHUNK - 1) // CHUNK
+    for c in range_constexpr(n_chunks):
+        lo = c * CHUNK
+        hi = min(lo + CHUNK, N)
+        for i in range_constexpr(lo, hi):
+            tanh_vals[i] = fx.Float32(
+                rocdl.tanh(T.f32, as_ir_value(gs[i] * _half_scale))
+            )
+        rocdl.sched_barrier(0)
+        prev_lo = (c - 1) * CHUNK if c > 0 else None
+        prev_hi = lo if c > 0 else None
+        if prev_lo is not None:
+            for i in range_constexpr(prev_lo, prev_hi):
+                sig = _half * (_one + tanh_vals[i])
+                if swiglu:
+                    results[i] = gs[i] * sig * (us[i] + _one)
+                else:
+                    results[i] = gs[i] * sig * us[i]
+    # Drain last chunk's VALU
+    drain_lo = (n_chunks - 1) * CHUNK
+    for i in range_constexpr(drain_lo, N):
+        sig = _half * (_one + tanh_vals[i])
         if swiglu:
-            results.append(gs[i] * rcp_vals[i] * (us[i] + _one))
+            results[i] = gs[i] * sig * (us[i] + _one)
         else:
-            results.append(gs[i] * rcp_vals[i] * us[i])
+            results[i] = gs[i] * sig * us[i]
     return results
 
 
