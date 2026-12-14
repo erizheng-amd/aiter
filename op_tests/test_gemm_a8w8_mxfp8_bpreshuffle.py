@@ -33,6 +33,7 @@ row is the 8-wave kernel (mxscale_bpreshuffle_8wave_kernel), bitwise equal.
 import argparse
 import itertools
 import tempfile
+import time
 from unittest import mock
 
 import pandas as pd
@@ -418,18 +419,49 @@ def test_gemm_gfx950(m, n, k, kernel, w_scale_block):
     return ret
 
 
-def test_decsk_graph_replay(m=590, n=5120, k=8192, tile="t208x128x128_w1x4_sk2_bd1"):
+# decsk rows for the CUDA-graph test, first that fits the device: RT 13 at grid 240, then
+# grid 128 for a CU-partitioned gfx950 (every workgroup of a decsk launch must be resident)
+DECSK_GRAPH_CASES_GFX950 = [
+    (590, 5120, 8192, "t208x128x128_w1x4_sk2_bd1"),
+    (64, 1792, 5120, "t64x64x128_w1x4_sk4_bd2"),
+]
+
+
+def decsk_fits(m, n, k, name):
+    """A decsk kernelName runs (m, n, k) on this device (grid within its CU count), else the
+    dispatcher would run the heuristic tile instead."""
+    from aiter.ops.flydsl.gemm_a8w8_mxfp8_decode import (
+        fits_shape_decsk,
+        parse_mxfp8_decsk_kernel_name,
+    )
+
+    cfg = parse_mxfp8_decsk_kernel_name(name)
+    return cfg is not None and fits_shape_decsk(m, n, k, cfg)
+
+
+def test_decsk_graph_replay():
     """A decsk row captured in a CUDA graph twice (its epoch counters advance on every
     launch), replayed three times, then run eagerly on the capture stream: every output
-    bitwise equal to the eager call. Twice: with the counters created by an eager call on
-    the capture stream first (warm), and created inside the capture (cold: that graph's own
-    set, zeroed on every replay; an eager call between the capture and the first replay
-    runs on a set of its own). Warm too, the capture gets a set of its own, so a replay on
-    another stream overlapping eager calls on the capture stream stays bitwise equal."""
+    bitwise equal to the eager call. With the counters created by an eager call on the
+    capture stream first (warm), and, where torch can allocate inside a capture (2.10+),
+    created inside the capture (cold: that graph's own set, zeroed on every replay; an
+    eager call between the capture and the first replay runs on a set of its own). Warm
+    too, the capture gets a set of its own there, so a replay on another stream
+    overlapping eager calls on the capture stream stays bitwise equal. Runs the first
+    ``DECSK_GRAPH_CASES_GFX950`` row the device fits; skipped if none does."""
     from aiter.ops.flydsl import gemm_a8w8_mxfp8_decode as decode_mod
     from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
     from aiter.utility import graph_alloc
 
+    fit = [
+        c
+        for c in DECSK_GRAPH_CASES_GFX950
+        if decsk_fits(*c[:3], f"flydsl_mxfp8_decsk_{c[3]}")
+    ]
+    if not fit:
+        aiter.logger.info("decsk CUDA-graph replay: skipped, no case fits this device")
+        return
+    m, n, k, tile = fit[0]
     name = f"flydsl_mxfp8_decsk_{tile}"
     g = torch.Generator(device="cuda").manual_seed(1)
     x = (torch.randn(m, k, generator=g) * 2).to(dtypes.fp8)
@@ -457,7 +489,8 @@ def test_decsk_graph_replay(m=590, n=5120, k=8192, tile="t208x128x128_w1x4_sk2_b
         sets.append(cnt.data_ptr())
         return cnt
 
-    for warm in (True, False):
+    # torch < 2.10 cannot allocate a persistent buffer inside a capture: warm only
+    for warm in (True, False) if graph_alloc.ROUTES_INSIDE_CAPTURE else (True,):
         outs = [torch.full((m, n), float("nan"), dtype=dtypes.bf16) for _ in range(2)]
         stream = torch.cuda.Stream()
         if warm:
@@ -517,7 +550,122 @@ def test_decsk_graph_replay(m=590, n=5120, k=8192, tile="t208x128x128_w1x4_sk2_b
             run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, outs[0], name, "32x32")
         torch.cuda.synchronize()
         assert same(outs[0]), (name, warm, "eager after replays")
-    aiter.logger.info("decsk CUDA-graph replay (warm and cold capture): OK")
+    modes = "warm and cold" if graph_alloc.ROUTES_INSIDE_CAPTURE else "warm"
+    aiter.logger.info(f"decsk CUDA-graph replay ({name}, {modes} capture): OK")
+
+
+def _stall_blocker():
+    """A kernel standing in for a persistent / communication kernel that waits on work queued
+    after a decsk GEMM: each workgroup takes all of a CU's LDS (one a CU), counts itself in
+    SEEN[0], polls FLAG until it is set or ``polls`` polls run out, and counts a run-out in
+    SEEN[1]."""
+    import flydsl.compiler as flyc
+    import flydsl.expr as fx
+    from flydsl._mlir.dialects import llvm
+    from flydsl.expr.typing import T
+
+    @fx.struct
+    class Shared:
+        hold: fx.Array[fx.Uint8, 160 * 1024, 16]
+
+    @flyc.kernel(name="decsk_stall_blocker", known_block_size=[64, 1, 1])
+    def kernel(arg_flag: fx.Int64, arg_seen: fx.Int64, polls: fx.Int32):
+        smem = fx.SharedAllocator().allocate(Shared).peek()
+
+        def add(addr, v):
+            ptr = fx.inttoptr(
+                fx.PointerType.get(
+                    T.i32, address_space=fx.AddressSpace.Global, alignment=4
+                ),
+                addr,
+            )
+            return fx.Int32(
+                llvm.AtomicRMWOp(
+                    llvm.AtomicBinOp.add, ptr.llvm_ptr, fx.Int32(v).ir_value(),
+                    llvm.AtomicOrdering.monotonic, syncscope="agent", alignment=4,
+                ).result
+            )  # fmt: skip
+
+        if fx.thread_idx.x == 0:
+            fx.ptr_store(fx.Int32(0), fx.recast_iter(fx.Int32, smem.hold.ptr))
+            add(arg_seen, 1)
+            v = add(arg_flag, 0)
+            n = fx.Int32(0)
+            while (v == 0) & (n < polls):
+                fx.rocdl.s_sleep(64)
+                v = add(arg_flag, 0)
+                n = n + 1
+            if v == 0:
+                add(arg_seen + fx.Int64(4), 1)
+
+    @flyc.jit
+    def launch(
+        FLAG: fx.Tensor,
+        SEEN: fx.Tensor,
+        polls: fx.Int32,
+        grid: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel(
+            fx.Int64(fx.ptrtoint(fx.get_iter(FLAG))), fx.Int64(fx.ptrtoint(fx.get_iter(SEEN))), polls
+        ).launch(grid=(fx.Int64(grid), 1, 1), block=(64, 1, 1), stream=stream)  # fmt: skip
+
+    return launch
+
+
+def test_decsk_no_stall(m=96, n=5120, k=8192, tile="t96x128x128_w1x4_sk2_bd2"):
+    """A decsk call must finish while another kernel holds every CU but one per XCD and waits
+    on a flag set only after the call (a wait cycle: the blocker waits on the GEMM, the GEMM's
+    splits share an XCD with one free CU). The splits' bounded wait lets the first split give
+    its group to the late one; a split-to-split wait without a bound hangs here. Checks the
+    call finished before the blocker ran out of polls, bitwise equal to an unblocked call.
+    Full 256-CU MI355X only (8 XCDs)."""
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
+
+    cus = torch.cuda.get_device_properties(0).multi_processor_count
+    if cus != 256:
+        aiter.logger.info(f"decsk no-stall: skipped on {cus} CUs")
+        return
+    name = f"flydsl_mxfp8_decsk_{tile}"
+    g = torch.Generator(device="cuda").manual_seed(2)
+    x = (torch.randn(m, k, generator=g) * 2).to(dtypes.fp8)
+    w = shuffle_weight(
+        (torch.randn(n, k, generator=g) * 2).to(dtypes.fp8), layout=(16, 16)
+    )
+    xs, ws = (
+        torch.randint(122, 133, shape, dtype=torch.uint8, generator=g).view(
+            dtypes.fp8_e8m0
+        )
+        for shape in ((m, k // 32), (n // 32, k // 32))
+    )
+    ref = torch.empty(m, n, dtype=dtypes.bf16)
+    run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, ref, name, "32x32")
+    blocker = _stall_blocker()
+    flag, seen = torch.zeros(1, dtype=torch.int32), torch.zeros(2, dtype=torch.int32)
+    blocker(flag, seen, 1, 1, torch.cuda.current_stream())  # compile
+    gemm_s, block_s = torch.cuda.Stream(), torch.cuda.Stream()
+    out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+    gemm_s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(gemm_s):  # this stream's counters, outside the timed part
+        run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, torch.empty_like(ref), name, "32x32")
+    torch.cuda.synchronize()
+    flag.zero_()
+    seen.zero_()
+    torch.cuda.synchronize()
+    hold = cus - 8  # one free CU per XCD
+    with torch.cuda.stream(block_s):
+        blocker(flag, seen, 5_000_000, hold, block_s)
+    t0 = time.time()
+    while int(seen[0].item()) < hold and time.time() - t0 < 30:
+        time.sleep(0.01)
+    assert int(seen[0].item()) == hold, f"blocker resident {int(seen[0])}/{hold}"
+    with torch.cuda.stream(gemm_s):
+        run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, out, name, "32x32")
+        flag.fill_(1)  # releases the blocker only after the GEMM
+    torch.cuda.synchronize()
+    assert int(seen[1].item()) == 0, "decsk stalled until the blocker gave up"
+    assert torch.equal(out.view(torch.int16), ref.view(torch.int16)), name
+    aiter.logger.info(f"decsk no-stall ({name}, {hold} CUs held): OK")
 
 
 def test_bad_out_raises(m=17, n=5120, k=8192):
@@ -678,6 +826,7 @@ if __name__ == "__main__":
 
         test_bad_out_raises()
         test_decsk_graph_replay()
+        test_decsk_no_stall()
         test_npl_runs_without_preload()
 
         cases = [
@@ -696,6 +845,17 @@ if __name__ == "__main__":
             (m, n, k, f"flydsl_mxfp8_decsk_{tile}", "1x32")
             for m, n, k, tile in DECSK_1X32_CASES_GFX950
         ]
+        # a decsk row whose grid this device cannot hold at once runs the heuristic tile
+        n_cases = len(cases)
+        cases = [
+            c
+            for c in cases
+            if not c[3].startswith("flydsl_mxfp8_decsk_") or decsk_fits(*c[:4])
+        ]
+        if len(cases) < n_cases:
+            aiter.logger.info(
+                f"decsk: {n_cases - len(cases)} cases skipped, grid over this device"
+            )
         cases += [
             (m, n, k, f"flydsl_mxpsh_{tile}_pf_sp", wsb)
             for wsb, (m, n, k, tile) in itertools.product(

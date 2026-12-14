@@ -571,11 +571,14 @@ def compile_mxfp8_gemm_kwave(
 # ===========================================================================
 DECSK_CNT_STRIDE = 32  # dwords: one counter per 128-byte line
 DECSK_EPOCH = 8  # what one call adds to each counter it uses: a power of 2 >= KS
-DECSK_GRID_MAX = 256  # every workgroup resident at once (the epoch wait)
+DECSK_GRID_MAX = 256  # workgroups a launch may use: the counter set's capacity
 DECSK_REG_BUDGET = (
     256  # 8 waves put two on each SIMD: 256 VGPRs a wave, accumulators included
 )
 DECSK_SLOT_ROW = 128  # LDS bytes of one A row in a ring slot (one 128-K step)
+DECSK_SPIN_POLLS = (
+    4096  # arrival polls before a split gives its group to the last arrival
+)
 
 
 def decsk_geometry(N, M, RT, NIW, NWM, KS):
@@ -669,14 +672,23 @@ def compile_mxfp8_gemm_decsk(
         one chunk hit distinct banks. Rows past M read 0 (the row is in the bounds-checked voffset); their stores are dropped.
       - One s_barrier a K step: loaders pass it once step s has landed, MFMA waves once their
         reads of step s - 1 are issued; after it the loaders refill step s - 1's slot.
-    Hand-off, no atomics into outputs: wave w of split kz cuts its RT NIW tiles into KS groups,
-    stores every group but group kz as fp32 partials into the slab, drains them and arrives on the
-    (tile, wave) counter; once the epoch is complete it sums group kz over the splits in split
-    order, rounds once to bf16 and stores. Each call adds ``DECSK_EPOCH`` to every counter it uses
-    (never reset; calls sharing a counter set must not overlap). Placement: workgroup
+    Hand-off, no atomics into outputs, no unbounded wait: wave w of split kz cuts its RT NIW
+    tiles into KS groups (group g is split g's), stores every group but group kz as fp32
+    partials into the slab, drains them to L2 and arrives on the (tile, wave) word: a 64-bit
+    word, arrivals in the low half (each call adds ``DECSK_EPOCH``, never reset), a bit per split
+    that gave up in the high half. A split that is not the last waits at most
+    ``DECSK_SPIN_POLLS`` polls; once all arrived it sums group kz over the splits in split order
+    (its own part from registers, the others' read past L1), rounds once to bf16 and stores. A
+    split that runs out of polls publishes group kz too and sets its bit: the last arrival sees
+    the bits set before it arrived, reduces those groups and clears their bits; a split whose
+    bit lands after the last arrival sees the arrivals complete and reduces its group itself,
+    clearing its bit. Atomics on the one word are ordered, so every group is reduced exactly
+    once and every bit is cleared by its reducer. No split waits without bound, so a split that
+    gets no CU (other kernels hold them) cannot strand the ones that did: they give up, leave,
+    and the late split finishes the tile. The sum is the same whoever reduces (deterministic).
+    Calls sharing a counter set must not overlap. Placement: workgroup
     b = (g KS + kz) 8 + x, g = (nb // 8) n_mb + mb, x = nb % 8, so the splits of a tile share
-    b % 8, one XCD under gfx950's round-robin dispatch, and the partials are read from that L2.
-    The wait needs every workgroup resident: grid <= ``DECSK_GRID_MAX``.
+    b % 8, one XCD under gfx950's round-robin dispatch, and the partials stay in its L2.
     W_s: 32x32 e8m0 [N / 32, K / 32] row-major (``w32``) or the 1x32 scale in
     ``shuffle_scale_a16w4`` order.
     """
@@ -1027,46 +1039,105 @@ def compile_mxfp8_gemm_decsk(
                     fx.memref_store_vec(v.to(fx.BFloat16), reg)
                     fx.copy(out_atom, reg, fx.slice(out_buf, (None, idx)))
 
-                cnt_addr = arg_cnt + fx.Int64(
-                    (tile * NWM + wave) * (DECSK_CNT_STRIDE * 4)
+                # (tile, wave) word, 64-bit: arrivals in the low half (each call adds
+                # DECSK_EPOCH, never reset), a bit per split that gave up waiting in the high half.
+                # Atomics on the one word are ordered, so every group is reduced exactly once.
+                cnt_ptr = fx.inttoptr(
+                    fx.PointerType.get(
+                        T.i64, address_space=fx.AddressSpace.Global, alignment=8
+                    ),
+                    arg_cnt + fx.Int64((tile * NWM + wave) * (DECSK_CNT_STRIDE * 4)),
                 )
                 inc = (kz < DECSK_EPOCH % KS).select(
                     fx.Int32(DECSK_EPOCH // KS + 1), fx.Int32(DECSK_EPOCH // KS)
                 )
 
-                def atomic_add(value):
-                    ptr = fx.inttoptr(fx.PointerType.get(T.i32, address_space=fx.AddressSpace.Global, alignment=4),
-                                      cnt_addr)  # fmt: skip
-                    return fx.Int32(llvm.AtomicRMWOp(llvm.AtomicBinOp.add, ptr.llvm_ptr, fx.Int32(value).ir_value(),
+                def word_op(op, value):
+                    return fx.Int64(llvm.AtomicRMWOp(op, cnt_ptr.llvm_ptr, fx.Int64(value).ir_value(),
                                                      llvm.AtomicOrdering.monotonic, syncscope="agent",
-                                                     alignment=4).result)  # fmt: skip
+                                                     alignment=8).result)  # fmt: skip
+
+                # acquire side: partials are read past this CU's L1 (sc0 sc1), from the L2 of the
+                # XCD every split of the tile runs on
+                load_cv = fx.make_copy_atom(fx.rocdl.BufferCopy128b(17), fx.Int32)
+
+                def store_part(r, i):
+                    reg = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
+                    fx.memref_store_vec(Vec(flat[i]).bitcast(fx.Int32), reg)
+                    fx.copy(slab_atom, reg, fx.slice(slab_buf, (None, slab_idx(r, i))))
+
+                def reduce_group(g, own=None):
+                    """Sum group g over the splits in split order (deterministic whoever
+                    reduces it), round once to bf16, store; split ``own``'s part is in registers.
+                    """
+                    # every load of the group first (they overlap in flight), then the sums
+                    # and stores: a store between them would keep later loads behind it
+                    parts = [[None if k == own else buf_load(slab_buf, load_cv, slab_idx(k, i), 4, 0).bitcast(fx.Float32)
+                              for k in range_constexpr(KS)] for i in groups[g]]  # fmt: skip
+                    for j, i in enumerate(groups[g]):
+                        v = None
+                        for k in range_constexpr(KS):
+                            p = Vec(flat[i]) if k == own else parts[j][k]
+                            v = p if v is None else v + p
+                        store_out(i, v)
 
                 for r in range_constexpr(KS):
                     if kz == r:
-                        mine = groups[r]
+                        # publish the groups the other splits reduce, drain them to L2 (release),
+                        # count the arrival, wait a bounded number of polls for the others
                         for i in [i for gi in range(KS) if gi != r for i in groups[gi]]:
-                            reg = fx.make_rmem_tensor(fx.make_layout(4, 1), fx.Int32)
-                            fx.memref_store_vec(Vec(flat[i]).bitcast(fx.Int32), reg)
-                            fx.copy(
-                                slab_atom,
-                                reg,
-                                fx.slice(slab_buf, (None, slab_idx(r, i))),
-                            )
+                            store_part(r, i)
                         fx.rocdl.s_waitcnt(vmcnt=0)
+                        st = fx.Int32(0)
+                        base = fx.Int32(0)
                         if lane == 0:
-                            old = atomic_add(inc)
-                            base = old - (old & (DECSK_EPOCH - 1))  # i32 wrap included
-                            arrived = old + inc - base
-                            while arrived < DECSK_EPOCH:
-                                arrived = atomic_add(0) - base
-                        parts = [[None if k == r else buf_load(slab_buf, slab_atom, slab_idx(k, i), 4, 0).bitcast(fx.Float32)
-                                  for k in range_constexpr(KS)] for i in mine]  # fmt: skip
-                        for j, i in enumerate(mine):
-                            v = None
-                            for k in range_constexpr(KS):
-                                p = Vec(flat[i]) if k == r else parts[j][k]
-                                v = p if v is None else v + p
-                            store_out(i, v)
+                            old = word_op(llvm.AtomicBinOp.add, inc)
+                            cnt = old.to(fx.Int32)
+                            base = cnt - (cnt & (DECSK_EPOCH - 1))  # i32 wrap included
+                            arrived = cnt + inc - base
+                            polls = fx.Int32(0)
+                            while (arrived < DECSK_EPOCH) & (polls < DECSK_SPIN_POLLS):
+                                arrived = (
+                                    word_op(llvm.AtomicBinOp.add, 0).to(fx.Int32) - base
+                                )
+                                polls = polls + 1
+                            # bit 0: reduce group r (all arrived); bits 8+: the groups whose
+                            # owners gave up before this split, the last, arrived; bit 1: gave up
+                            gave_up = (cnt + inc - base == DECSK_EPOCH).select(
+                                (old >> 32).to(fx.Int32) << 8, fx.Int32(0)
+                            )
+                            st = (arrived >= DECSK_EPOCH).select(
+                                fx.Int32(1), fx.Int32(2)
+                            ) | gave_up
+                        # lane 0's decision for the whole wave (lane 0 is the first active lane)
+                        state = fx.Int32(fx.rocdl.readfirstlane(T.i32, st))
+                        if (state & 2) != 0:
+                            # gave up: publish group r too, then flag it on the word; if the
+                            # last split had arrived meanwhile it did not see the flag, so this
+                            # split still reduces group r itself (and clears its flag after)
+                            for i in groups[r]:
+                                store_part(r, i)
+                            fx.rocdl.s_waitcnt(vmcnt=0)
+                            st2 = fx.Int32(0)
+                            if lane == 0:
+                                old2 = word_op(llvm.AtomicBinOp._or, 1 << (32 + r))
+                                late = old2.to(fx.Int32) - base >= DECSK_EPOCH
+                                st2 = late.select(fx.Int32(5), fx.Int32(0))
+                            state = fx.Int32(fx.rocdl.readfirstlane(T.i32, st2))
+                        if (state & 1) != 0:
+                            reduce_group(r, own=r)
+                        if ((state & 4) != 0) & (lane == 0):
+                            word_op(llvm.AtomicBinOp._and, ~(1 << (32 + r)))
+                        # the last arrival reduces the groups whose owners gave up, then clears
+                        # their flags
+                        for g in [g for g in range(KS) if g != r]:
+                            if (state & (1 << (8 + g))) != 0:
+                                reduce_group(g)
+                        if ((state >> 8) != 0) & (lane == 0):
+                            word_op(
+                                llvm.AtomicBinOp._and,
+                                (fx.Int64(state >> 8) << 32) ^ fx.Int64(-1),
+                            )
 
     @flyc.jit
     def launch(

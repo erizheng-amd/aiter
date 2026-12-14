@@ -288,10 +288,11 @@ def _decsk_args(cfg: dict) -> dict:
 
 
 def fits_shape_decsk(M: int, N: int, K: int, cfg: dict) -> bool:
-    """The decsk kernel's contract: its static constraints, every workgroup resident
-    and 32-bit offsets. The splits of a tile wait for each other, so the grid must fit
-    at once: <= ``DECSK_GRID_MAX`` and <= the CU count (one workgroup a CU is all its
-    LDS / registers guarantee; a CU-partitioned device has fewer CUs).
+    """The decsk kernel's contract: its static constraints, a grid within the counter set
+    (``DECSK_GRID_MAX``) and the CU count, and 32-bit offsets. The CU bound is for speed,
+    not correctness: no split waits without bound, but one that runs out of polls waiting for
+    a split without a CU leaves its group to the last arrival, so a grid that cannot be
+    resident at once (a CU-partitioned device) would run serialized.
     """
     from aiter.jit.utils.chip_info import get_cu_num
 
@@ -313,6 +314,40 @@ def fits_shape_decsk(M: int, N: int, K: int, cfg: dict) -> bool:
     )
 
 
+@functools.lru_cache(maxsize=256)
+def _decsk_nk(
+    kernel_name: str, w_scale_block: str, b_shape: tuple, w_scale_shape: tuple, dtypes
+) -> tuple | None:
+    """decsk_plan's part that does not depend on M, cached per (row, B, w_scale) as
+    ``_nk_plan``: the name, the w_scale block and shape, 1-byte storage, the static
+    constraints, and the M-free geometry (block_m, 8-rounded column blocks, and the m-blocks
+    whose grid stays within ``DECSK_GRID_MAX`` and the CU count, see ``fits_shape_decsk``).
+    """
+    from aiter.jit.utils.chip_info import get_cu_num
+
+    from .kernels.mxfp8_gemm_decode import DECSK_GRID_MAX, decsk_config_ok
+
+    if w_scale_block not in ("1x32", "32x32"):
+        return None
+    cfg = parse_mxfp8_decsk_kernel_name(kernel_name)
+    if cfg is None or len(b_shape) != 2:
+        return None
+    N, K = b_shape
+    w_rows = N // SCALE_GROUP if w_scale_block == "32x32" else N
+    if tuple(w_scale_shape) != (w_rows, K // SCALE_GROUP):
+        return None
+    if any(dt.itemsize != 1 for dt in dtypes):
+        raise ValueError(
+            f"[FlyDSL mxfp8 decsk] A, B, x_scale, w_scale need 1-byte storage: {dtypes}"
+        )
+    a = _decsk_args(cfg)
+    if not decsk_config_ok(N, K, **a) or N * K >= _I32_MAX:
+        return None
+    nb8 = -(-(N // (16 * a["NIW"] * a["NWM"])) // 8) * 8
+    max_mb = min(DECSK_GRID_MAX, get_cu_num()) // (nb8 * a["KS"])
+    return N, K, cfg["block_m"], nb8, max_mb, tuple(a.items())
+
+
 def decsk_plan(
     kernel_name: str,
     w_scale_block: str,
@@ -321,32 +356,34 @@ def decsk_plan(
     x_scale_shape: tuple,
     w_scale_shape: tuple,
     dtypes: tuple,
-) -> dict | None:
-    """The config a decsk kernelName runs A [M, K] x B [N, K] with, or None where it does not
-    (not a decsk name, a w_scale block other than 1x32 / 32x32 or of another shape, a shape
-    outside ``fits_shape_decsk``: a padded-M lookup can hand a row to an M it does not take).
-    Raises ValueError, as ``kwave_plan``, for operands the kernel would read wrong: storage
-    other than 1 byte (``dtypes`` of A, B, x_scale, w_scale) or an x_scale not [M, K/32].
-    """
-    cfg = parse_mxfp8_decsk_kernel_name(kernel_name)
-    if cfg is None or w_scale_block not in ("1x32", "32x32"):
+) -> tuple | None:
+    """(kernel args, grid, m-blocks, slab bytes) a decsk kernelName runs A [M, K] x B [N, K]
+    with, or None where it does not (not a decsk name, a w_scale block other than 1x32 /
+    32x32 or of another shape, a shape outside ``fits_shape_decsk``: a padded-M lookup can
+    hand a row to an M it does not take). Raises ValueError, as ``kwave_plan``, for operands
+    the kernel would read wrong: storage other than 1 byte (``dtypes`` of A, B, x_scale,
+    w_scale) or an x_scale not [M, K/32]. The M-free part is cached (``_decsk_nk``); per
+    call only M's bounds and the A / x_scale shapes, a few integer compares."""
+    nk = _decsk_nk(
+        kernel_name, w_scale_block, tuple(b_shape), tuple(w_scale_shape), dtypes
+    )
+    if nk is None:
         return None
-    if len(a_shape) != 2 or len(b_shape) != 2 or a_shape[1] != b_shape[1]:
+    N, K, bm, nb8, max_mb, args = nk
+    if len(a_shape) != 2 or a_shape[1] != K:
         return None
-    (M, K), N = a_shape, b_shape[0]
-    w_rows = N // SCALE_GROUP if w_scale_block == "32x32" else N
-    if tuple(w_scale_shape) != (w_rows, K // SCALE_GROUP):
-        return None
-    if any(dt.itemsize != 1 for dt in dtypes):
-        raise ValueError(
-            f"[FlyDSL mxfp8 decsk] A, B, x_scale, w_scale need 1-byte storage: {dtypes}"
-        )
+    M = a_shape[0]
     if tuple(x_scale_shape) != (M, K // SCALE_GROUP):
         raise ValueError(
             f"[FlyDSL mxfp8 decsk] x_scale {tuple(x_scale_shape)}: expected "
             f"{(M, K // SCALE_GROUP)}"
         )
-    return cfg if fits_shape_decsk(M, N, K, cfg) else None
+    n_mb = -(-M // bm)
+    if M <= 0 or n_mb > max_mb or M * K >= _I32_MAX or M * N * 2 >= _I32_MAX:
+        return None
+    a = dict(args)
+    grid = nb8 * n_mb * a["KS"]
+    return args, grid, n_mb, grid * a["NWM"] * a["RT"] * a["NIW"] * 1024
 
 
 @aot_factory("gemm_a8w8_mxfp8_decsk")
@@ -369,10 +406,11 @@ _DECSK_COUNTERS: dict = {}
 
 
 def _decsk_counters(device: int, stream: int) -> Tensor:
-    """Epoch counters of one (device, stream, capture): eager calls on a stream never
-    overlap, so they share a set. A call waits for its counters to advance one epoch past the
-    value it found, which needs every counter at a multiple of ``DECSK_EPOCH`` when a call
-    starts: a set is zeroed when built and only whole calls add to it. Every CUDA-graph
+    """Arrival words of one (device, stream, capture): eager calls on a stream never
+    overlap, so they share a set. A call counts arrivals one epoch past the value it found
+    (the low half of each 64-bit (tile, wave) word), which needs every count at a multiple of
+    ``DECSK_EPOCH`` when a call starts, and the give-up bits (high half) clear: a set is
+    zeroed when built, only whole calls add to it, and each bit is cleared by its reducer. Every CUDA-graph
     capture builds a set of its own, zeroed by that graph's replays, even when the capture
     stream already has an eager set: a graph can replay on another stream, overlapping eager
     calls on the capture stream, and must not share their counters (eager calls and other
@@ -402,25 +440,31 @@ def _decsk_counters(device: int, stream: int) -> Tensor:
     return cnt
 
 
+@functools.cache
+def _decsk_run_deps():
+    """The launch helpers, imported once (not on every call)."""
+    from .gemm_a8w8_mxfp8_4wave import _w_scale_shuffled
+    from .kernels.tensor_shim import _run_compiled, current_stream_arg
+
+    return _w_scale_shuffled, _run_compiled, current_stream_arg
+
+
 def run_gemm_a8w8_mxfp8_decsk(
     XQ: Tensor,
     WQ: Tensor,
     x_scale: Tensor,
     w_scale: Tensor,
     Out: Tensor,
-    cfg: dict,
+    plan: tuple,
     w_scale_block: str,
 ) -> Tensor:
     """Run the decsk GEMM into the bf16 ``Out`` [M, N] with the :func:`decsk_plan` the
-    dispatcher looked up: XQ (M, K) fp8 row-major, WQ (N, K) ``shuffle_weight(.., (16, 16))``,
+    dispatcher looked up (it checked the operands' shapes and storage): XQ (M, K) fp8 row-major, WQ (N, K) ``shuffle_weight(.., (16, 16))``,
     x_scale [M, K/32] row-major e8m0, w_scale 32x32 [N/32, K/32] row-major or 1x32 [N, K/32]
     (shuffled once per tensor, the 4-wave backend's cache). One launch, its own fixed-order
     split-K sum (deterministic); the first call on a stream creates its counters (inside a
     CUDA-graph capture too: that graph's own set, zeroed on every replay)."""
-    from .gemm_a8w8_mxfp8_4wave import _w_scale_shuffled
-    from .kernels.mxfp8_gemm_decode import decsk_geometry
-    from .kernels.tensor_shim import _run_compiled, current_stream_arg
-
+    _w_scale_shuffled, _run_compiled, current_stream_arg = _decsk_run_deps()
     dev = XQ.device
     if (
         WQ.device != dev
@@ -433,10 +477,7 @@ def run_gemm_a8w8_mxfp8_decsk(
         raise ValueError("[FlyDSL mxfp8 decsk] x_scale / w_scale must be contiguous")
     M, K = int(XQ.shape[0]), int(XQ.shape[1])
     N = int(WQ.shape[0])
-    a = _decsk_args(cfg)
-    grid, n_mb, _, slab_bytes = decsk_geometry(
-        N, M, a["RT"], a["NIW"], a["NWM"], a["KS"]
-    )
+    args, grid, n_mb, slab_bytes = plan
     w32 = w_scale_block == "32x32"
     out_c = (
         Out
@@ -447,7 +488,7 @@ def run_gemm_a8w8_mxfp8_decsk(
         ws = w_scale.view(torch.uint8).view(-1) if w32 else _w_scale_shuffled(w_scale)
         slab = torch.empty(slab_bytes, dtype=torch.uint8, device=dev)
         _run_compiled(
-            compile_mxfp8_decsk_gemm.lazy(N=N, K=K, w32=w32, **a),
+            compile_mxfp8_decsk_gemm.lazy(N=N, K=K, w32=w32, **dict(args)),
             XQ.contiguous().view(torch.int8).view(-1),
             WQ.contiguous().view(torch.int8).view(-1),
             out_c.view(-1),

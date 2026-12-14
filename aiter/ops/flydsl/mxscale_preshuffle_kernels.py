@@ -619,13 +619,15 @@ def run_gemm_a8w8_mxfp8_gfx950(
             f"supported: {sorted(MXFP8_ROW_SCALES_BY_W_SCALE_BLOCK)}"
         )
 
+    # a tuned row whose backend declines this call runs the heuristic tile, untuned or not
+    tuned = kernel_name is not None
     warn_untuned = False
     if kernel_name is not None and kernel_name.startswith(f"{MXFP8_DECSK_PREFIX}_"):
         from .gemm_a8w8_mxfp8_decode import decsk_plan, run_gemm_a8w8_mxfp8_decsk
 
         # The decode split-K kernel writes bf16 and reads 1x32 / 32x32 w_scales; a padded-M
         # lookup can hand its row to an M it does not take: that call runs the heuristic tile.
-        cfg = decsk_plan(
+        plan = decsk_plan(
             kernel_name,
             w_scale_block,
             XQ.shape,
@@ -634,9 +636,9 @@ def run_gemm_a8w8_mxfp8_gfx950(
             w_scale.shape,
             (XQ.dtype, WQ.dtype, x_scale.dtype, w_scale.dtype),
         )
-        if cfg is not None and Out.dtype == torch.bfloat16:
+        if plan is not None and Out.dtype == torch.bfloat16:
             return run_gemm_a8w8_mxfp8_decsk(
-                XQ, WQ, x_scale, w_scale, Out, cfg, w_scale_block
+                XQ, WQ, x_scale, w_scale, Out, plan, w_scale_block
             )
         kernel_name = None
     if kernel_name is not None and kernel_name.startswith(f"{MXFP8_KWAVE_PREFIX}_"):
@@ -689,7 +691,7 @@ def run_gemm_a8w8_mxfp8_gfx950(
         # heuristic tile for this (tuned) shape instead.
         kernel_name = None
     else:
-        warn_untuned = kernel_name is None
+        warn_untuned = not tuned
 
     for name, t in (("XQ", XQ), ("WQ", WQ), ("Out", Out)):
         if not t.is_contiguous():
