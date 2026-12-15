@@ -619,7 +619,9 @@ def test_decsk_no_stall(m=96, n=5120, k=8192, tile="t96x128x128_w1x4_sk2_bd2"):
     splits share an XCD with one free CU). The splits' bounded wait lets the first split give
     its group to the late one; a split-to-split wait without a bound hangs here. Checks the
     call finished before the blocker ran out of polls, bitwise equal to an unblocked call.
-    Full 256-CU MI355X only (8 XCDs)."""
+    Full 256-CU MI355X only (8 XCDs); skipped where a non-waiting GEMM cannot finish under the
+    same blocker either (the dispatcher left an XCD with no free CU, so no wait cycle forms).
+    """
     from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
 
     cus = torch.cuda.get_device_properties(0).multi_processor_count
@@ -641,18 +643,54 @@ def test_decsk_no_stall(m=96, n=5120, k=8192, tile="t96x128x128_w1x4_sk2_bd2"):
     ref = torch.empty(m, n, dtype=dtypes.bf16)
     run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, ref, name, "32x32")
     blocker = _stall_blocker()
-    flag, seen = torch.zeros(1, dtype=torch.int32), torch.zeros(2, dtype=torch.int32)
-    blocker(flag, seen, 1, 1, torch.cuda.current_stream())  # compile
-    gemm_s, block_s = torch.cuda.Stream(), torch.cuda.Stream()
-    out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
-    gemm_s.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(gemm_s):  # this stream's counters, outside the timed part
-        run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, torch.empty_like(ref), name, "32x32")
-    torch.cuda.synchronize()
-    flag.zero_()
-    seen.zero_()
-    torch.cuda.synchronize()
+    blocker(*_blocker_args(), 1, 1, torch.cuda.current_stream())  # compile
     hold = cus - 8  # one free CU per XCD
+    # One stream pair for the control and the real call: the blocker and the GEMM need distinct
+    # hardware queues, which more streams in the process can break.
+    streams = torch.cuda.Stream(), torch.cuda.Stream()
+
+    def gemm(kernel_name, out):
+        return lambda: run_gemm_a8w8_mxfp8_gfx950(
+            x, w, xs, ws, out, kernel_name, "32x32"
+        )
+
+    # Control: a GEMM whose workgroups never wait on each other. If it cannot finish either, the
+    # blocker's workgroups left some XCD with no free CU on this machine (placement is up to the
+    # dispatcher; MI355X nodes differ), so the wait cycle this test needs cannot be built here.
+    control = "flydsl_mxpsh_96x128x128_F8_F8_B16_w4_x4_sk1"
+    if _gave_up_under_blocker(
+        blocker, hold, streams, gemm(control, torch.empty_like(ref))
+    ):
+        aiter.logger.info(
+            f"decsk no-stall: skipped, a non-waiting GEMM ({control}) also waits for the "
+            f"blocker with {cus - hold} CUs free (no free CU left on some XCD here)"
+        )
+        return
+    out = torch.full((m, n), float("nan"), dtype=dtypes.bf16)
+    gave_up = _gave_up_under_blocker(
+        blocker, hold, streams, gemm(name, out), warm=gemm(name, torch.empty_like(ref))
+    )
+    assert not gave_up, "decsk stalled until the blocker gave up"
+    assert torch.equal(out.view(torch.int16), ref.view(torch.int16)), name
+    aiter.logger.info(f"decsk no-stall ({name}, {hold} CUs held): OK")
+
+
+def _blocker_args():
+    return torch.zeros(1, dtype=torch.int32), torch.zeros(2, dtype=torch.int32)
+
+
+def _gave_up_under_blocker(blocker, hold, streams, call, warm=None):
+    """Run ``call`` on ``streams[0]`` while ``hold`` blocker workgroups (one a CU) wait on
+    ``streams[1]`` for a flag set only after it; return whether the blocker ran out of polls
+    first. ``warm`` runs on the GEMM stream beforehand (decsk keeps its split counters per
+    stream), outside the blocked part."""
+    flag, seen = _blocker_args()
+    gemm_s, block_s = streams
+    gemm_s.wait_stream(torch.cuda.current_stream())
+    if warm is not None:
+        with torch.cuda.stream(gemm_s):
+            warm()
+    torch.cuda.synchronize()
     with torch.cuda.stream(block_s):
         blocker(flag, seen, 5_000_000, hold, block_s)
     t0 = time.time()
@@ -660,12 +698,60 @@ def test_decsk_no_stall(m=96, n=5120, k=8192, tile="t96x128x128_w1x4_sk2_bd2"):
         time.sleep(0.01)
     assert int(seen[0].item()) == hold, f"blocker resident {int(seen[0])}/{hold}"
     with torch.cuda.stream(gemm_s):
-        run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, out, name, "32x32")
+        call()
         flag.fill_(1)  # releases the blocker only after the GEMM
     torch.cuda.synchronize()
-    assert int(seen[1].item()) == 0, "decsk stalled until the blocker gave up"
-    assert torch.equal(out.view(torch.int16), ref.view(torch.int16)), name
-    aiter.logger.info(f"decsk no-stall ({name}, {hold} CUs held): OK")
+    return int(seen[1].item()) != 0
+
+
+def test_decsk_counter_rollover(
+    m=96, n=5120, k=8192, tile="t96x128x128_w1x4_sk2_bd2", rounds=4
+):
+    """The arrival counts wrap past 2^32 without setting a give-up bit: the current
+    stream's words are seeded two epochs below the wrap, then four calls cross it, each
+    bitwise equal to the unseeded call. A wrap that carried into the bits would flag a
+    group nobody gave up, reduced by the last arrival from partials never stored. Runs on
+    the current stream: ``test_decsk_no_stall`` needs its streams on distinct hardware
+    queues, which more streams in the process can break."""
+    from aiter.ops.flydsl import gemm_a8w8_mxfp8_decode as decode_mod
+    from aiter.ops.flydsl.kernels.mxfp8_gemm_decode import (
+        DECSK_CNT_STRIDE,
+        DECSK_EPOCH,
+    )
+    from aiter.ops.flydsl.mxscale_preshuffle_kernels import run_gemm_a8w8_mxfp8_gfx950
+
+    name = f"flydsl_mxfp8_decsk_{tile}"
+    if not decsk_fits(m, n, k, name):
+        aiter.logger.info(f"decsk rollover: {name} skipped, grid over the device")
+        return
+    g = torch.Generator(device="cuda").manual_seed(3)
+    x = (torch.randn(m, k, generator=g) * 2).to(dtypes.fp8)
+    w = shuffle_weight(
+        (torch.randn(n, k, generator=g) * 2).to(dtypes.fp8), layout=(16, 16)
+    )
+    xs, ws = (
+        torch.randint(122, 133, shape, dtype=torch.uint8, generator=g).view(
+            dtypes.fp8_e8m0
+        )
+        for shape in ((m, k // 32), (n // 32, k // 32))
+    )
+    ref = torch.empty(m, n, dtype=dtypes.bf16)
+    run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, ref, name, "32x32")  # builds the set
+    cnt = decode_mod._DECSK_COUNTERS[
+        (torch.cuda.current_device(), torch.cuda.current_stream().cuda_stream, None)
+    ]
+    # count in the high half, no bits set, as a signed int64
+    seed = (((1 << 32) - 2 * DECSK_EPOCH) << 32) - (1 << 64)
+    out = torch.empty_like(ref)
+    for i in range(rounds):
+        cnt.view(torch.int64)[:: DECSK_CNT_STRIDE // 2].fill_(seed)
+        for j in range(4):
+            out.fill_(float("nan"))
+            run_gemm_a8w8_mxfp8_gfx950(x, w, xs, ws, out, name, "32x32")
+            torch.cuda.synchronize()
+            assert torch.equal(out.view(torch.int16), ref.view(torch.int16)), (i, j)
+    cnt.zero_()
+    aiter.logger.info(f"decsk counter rollover ({name}): OK")
 
 
 def test_bad_out_raises(m=17, n=5120, k=8192):
@@ -827,6 +913,7 @@ if __name__ == "__main__":
         test_bad_out_raises()
         test_decsk_graph_replay()
         test_decsk_no_stall()
+        test_decsk_counter_rollover()
         test_npl_runs_without_preload()
 
         cases = [

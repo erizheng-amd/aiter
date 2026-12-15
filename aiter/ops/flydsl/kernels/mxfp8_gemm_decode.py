@@ -675,9 +675,9 @@ def compile_mxfp8_gemm_decsk(
     Hand-off, no atomics into outputs, no unbounded wait: wave w of split kz cuts its RT NIW
     tiles into KS groups (group g is split g's), stores every group but group kz as fp32
     partials into the slab, drains them to L2 and arrives on the (tile, wave) word: a 64-bit
-    word, arrivals in the low half (each call adds ``DECSK_EPOCH``, never reset), a bit per split
-    that gave up in the high half. A split that is not the last waits at most
-    ``DECSK_SPIN_POLLS`` polls; once all arrived it sums group kz over the splits in split order
+    word, arrivals in the high half (each call adds ``DECSK_EPOCH``, never reset; the count wraps
+    out of bit 63, never into the bits), a bit per split that gave up in the low half. A split
+    that is not the last waits at most ``DECSK_SPIN_POLLS`` polls; once all arrived it sums group kz over the splits in split order
     (its own part from registers, the others' read past L1), rounds once to bf16 and stores. A
     split that runs out of polls publishes group kz too and sets its bit: the last arrival sees
     the bits set before it arrived, reduces those groups and clears their bits; a split whose
@@ -1039,9 +1039,11 @@ def compile_mxfp8_gemm_decsk(
                     fx.memref_store_vec(v.to(fx.BFloat16), reg)
                     fx.copy(out_atom, reg, fx.slice(out_buf, (None, idx)))
 
-                # (tile, wave) word, 64-bit: arrivals in the low half (each call adds
-                # DECSK_EPOCH, never reset), a bit per split that gave up waiting in the high half.
-                # Atomics on the one word are ordered, so every group is reduced exactly once.
+                # (tile, wave) word, 64-bit: arrivals in the high half (each call adds
+                # DECSK_EPOCH there, never reset; the count wraps out of bit 63), a bit per split
+                # that gave up waiting in the low half, so no add carries into the bits and no
+                # OR / AND reaches the count. Atomics on the one word are ordered, so every group
+                # is reduced exactly once.
                 cnt_ptr = fx.inttoptr(
                     fx.PointerType.get(
                         T.i64, address_space=fx.AddressSpace.Global, alignment=8
@@ -1091,20 +1093,20 @@ def compile_mxfp8_gemm_decsk(
                         st = fx.Int32(0)
                         base = fx.Int32(0)
                         if lane == 0:
-                            old = word_op(llvm.AtomicBinOp.add, inc)
-                            cnt = old.to(fx.Int32)
+                            old = word_op(llvm.AtomicBinOp.add, fx.Int64(inc) << 32)
+                            cnt = (old >> 32).to(fx.Int32)
                             base = cnt - (cnt & (DECSK_EPOCH - 1))  # i32 wrap included
                             arrived = cnt + inc - base
                             polls = fx.Int32(0)
                             while (arrived < DECSK_EPOCH) & (polls < DECSK_SPIN_POLLS):
-                                arrived = (
-                                    word_op(llvm.AtomicBinOp.add, 0).to(fx.Int32) - base
-                                )
+                                arrived = (word_op(llvm.AtomicBinOp.add, 0) >> 32).to(
+                                    fx.Int32
+                                ) - base
                                 polls = polls + 1
                             # bit 0: reduce group r (all arrived); bits 8+: the groups whose
                             # owners gave up before this split, the last, arrived; bit 1: gave up
                             gave_up = (cnt + inc - base == DECSK_EPOCH).select(
-                                (old >> 32).to(fx.Int32) << 8, fx.Int32(0)
+                                old.to(fx.Int32) << 8, fx.Int32(0)
                             )
                             st = (arrived >= DECSK_EPOCH).select(
                                 fx.Int32(1), fx.Int32(2)
@@ -1120,14 +1122,14 @@ def compile_mxfp8_gemm_decsk(
                             fx.rocdl.s_waitcnt(vmcnt=0)
                             st2 = fx.Int32(0)
                             if lane == 0:
-                                old2 = word_op(llvm.AtomicBinOp._or, 1 << (32 + r))
-                                late = old2.to(fx.Int32) - base >= DECSK_EPOCH
+                                old2 = word_op(llvm.AtomicBinOp._or, 1 << r)
+                                late = (old2 >> 32).to(fx.Int32) - base >= DECSK_EPOCH
                                 st2 = late.select(fx.Int32(5), fx.Int32(0))
                             state = fx.Int32(fx.rocdl.readfirstlane(T.i32, st2))
                         if (state & 1) != 0:
                             reduce_group(r, own=r)
                         if ((state & 4) != 0) & (lane == 0):
-                            word_op(llvm.AtomicBinOp._and, ~(1 << (32 + r)))
+                            word_op(llvm.AtomicBinOp._and, ~(1 << r))
                         # the last arrival reduces the groups whose owners gave up, then clears
                         # their flags
                         for g in [g for g in range(KS) if g != r]:
@@ -1136,7 +1138,7 @@ def compile_mxfp8_gemm_decsk(
                         if ((state >> 8) != 0) & (lane == 0):
                             word_op(
                                 llvm.AtomicBinOp._and,
-                                (fx.Int64(state >> 8) << 32) ^ fx.Int64(-1),
+                                fx.Int64(state >> 8) ^ fx.Int64(-1),
                             )
 
     @flyc.jit
