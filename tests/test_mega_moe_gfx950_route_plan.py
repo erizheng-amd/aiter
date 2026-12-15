@@ -1840,7 +1840,7 @@ _A4W4_FUSED_DIGESTS = {
     "v41_flash_ep8": "c96922441647d3128d9e249236c802f478279a7da331ea873f47aa5d3b1eb48d",
     "v41_flash_ep4": "0b70fb3eb45b2b8ae707240bfe37fb630ddccdb79d135c998ef39ca7af8f8130",
     "v41_flash_ep2": "33f3d469fa5c059ce6cffc285e4a2adf967fc55e05c737fc4111a78fd84f90da",
-    "kimi_k3_ep8": "fc9cfea4376f32c36a115dc3b7fb2dcfecff005471143049cdcd1deb842ed271",
+    "kimi_k3_ep8": "f4b2fa2386fdde8e86dfe760c38a6f11a88a6beacf9682bef97cfbae318ddf88",
 }
 _A8W4_FUSED_DIGESTS = {
     "kimi_k3_ep8": "4b90aa6488619c09acfff62548a3b428a69af96961627a48883fa56577b4da3a",
