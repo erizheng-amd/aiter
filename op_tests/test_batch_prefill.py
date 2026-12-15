@@ -1366,32 +1366,35 @@ def vectorize_kv_cache(
     return k_cache, v_cache
 
 
+_STATIC_PAGE_ASM_SHAPES = [
+    (1, 512, 512, 8, 1, False),
+    (1, 128, 1024, 8, 1, False),
+    (2, 512, 768, 8, 1, True),
+    (2, 256, 256, 16, 2, False),
+    (1, 1023, 1023, 8, 1, False),
+    (1, 1024, 1024, 8, 1, False),
+    (1, 1025, 1025, 8, 1, False),
+    (1, 2048, 2048, 8, 1, False),
+    (1, 2304, 2304, 8, 1, False),
+    (1, 4096, 4096, 8, 1, False),
+    (1, 4097, 4097, 8, 1, False),
+    (1, 4608, 4608, 8, 1, False),
+]
+
+
 @pytest.mark.parametrize(
     "kernel_dtype,head_dim,page_size,causal,min_seqlen_q,max_seqlen_q,kernel_ts_qo",
     _BATCH_PREFILL_ASM_CASES,
 )
 @pytest.mark.parametrize(
     "batch_size,qo_len,kv_len,num_qo_heads,num_kv_heads,randomize_lengths",
-    [
-        (1, 512, 512, 8, 1, False),
-        (1, 128, 1024, 8, 1, False),
-        (2, 512, 768, 8, 1, True),
-        (2, 256, 256, 16, 2, False),
-        (1, 1023, 1023, 8, 1, False),
-        (1, 1024, 1024, 8, 1, False),
-        (1, 1025, 1025, 8, 1, False),
-        (1, 2048, 2048, 8, 1, False),
-        (1, 2304, 2304, 8, 1, False),
-        (1, 4096, 4096, 8, 1, False),
-        (1, 4097, 4097, 8, 1, False),
-        (1, 4608, 4608, 8, 1, False),
-    ],
+    _STATIC_PAGE_ASM_SHAPES,
 )
 def test_batch_prefill_static_page_asm(
     kernel_dtype,
     head_dim,
-    causal,
     page_size,
+    causal,
     min_seqlen_q,
     max_seqlen_q,
     kernel_ts_qo,
@@ -1403,12 +1406,17 @@ def test_batch_prefill_static_page_asm(
     randomize_lengths,
 ):
     """Manifest-declared LINEAR static-page ASM PAGED_VARLEN correctness."""
-    if (min_seqlen_q > 0 and qo_len < min_seqlen_q) or (
-        max_seqlen_q > 0 and qo_len > max_seqlen_q
+    if skip_test_if(
+        (min_seqlen_q > 0 and qo_len < min_seqlen_q)
+        or (max_seqlen_q > 0 and qo_len > max_seqlen_q),
+        f"Q length {qo_len} is outside this ts_qo={kernel_ts_qo} row",
     ):
-        pytest.skip(f"Q length {qo_len} is outside this ts_qo={kernel_ts_qo} row")
-    if qo_len > 2048 and kernel_dtype != "fp8bf16":
-        pytest.skip("long-Q selector probe only applies to overlapping FP8 rows")
+        return
+    if skip_test_if(
+        qo_len > 2048 and kernel_dtype != "fp8bf16",
+        "long-Q selector probe only applies to overlapping FP8 rows",
+    ):
+        return
     if skip_test_if(
         get_gpu_arch() != "gfx950",
         "static-page batch-prefill asm is gfx950-only",
@@ -4502,6 +4510,11 @@ if __name__ == "__main__":
     for case in _HD128_BF16_PS128_CASES:
         test_batch_prefill_hd128_bf16_page128_asm(*case)
 
+    for case, shape in itertools.product(
+        _BATCH_PREFILL_ASM_CASES, _STATIC_PAGE_ASM_SHAPES
+    ):
+        test_batch_prefill_static_page_asm(*case, *shape)
+
     for qo_len, with_sink, (causal, window) in itertools.product(
         [1, 4], [False, True], _FULL_ATTENTION_CASES
     ):
@@ -4537,9 +4550,9 @@ if __name__ == "__main__":
                     args.return_lse,
                 )
             )
-            # fp8 has a bf16 output, and its hd256 page 64 goes to the ASM kernel.
-            if quant == "none"
-            or (dtype == torch.bfloat16 and (head_dim, page) != (256, 64))
+            # CK has no kernel at a page size of the ASM CSV. fp8 has a bf16 output.
+            if page not in _BATCH_PREFILL_ASM_PAGE_SIZES
+            and (quant == "none" or dtype == torch.bfloat16)
         ]
         aiter.logger.info(
             "FlyDSL vs CK batch prefill (markdown):\n%s",

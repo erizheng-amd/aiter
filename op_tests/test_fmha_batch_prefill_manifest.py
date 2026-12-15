@@ -59,6 +59,9 @@ def test_batch_prefill_manifest_declares_static_page_size():
             assert row["qscale"] == "no"
         assert int(row["ts_qo"]) > 0
         assert int(row["bdx"]) > 0
+        assert row["gqa_pow2"] in {"0", "1"}
+        assert row["lse"] in {"0", "1"}
+        assert int(row["tune_opt"]) >= 0
         assert (MANIFEST.parent / row["co_name"]).is_file()
 
         key = tuple(
@@ -162,3 +165,7 @@ def test_causal_fp8_schedule_boundaries(q_len, tile, pairing):
     assert len(matches) == 1
     assert int(matches[0]["ts_qo"]) == tile
     assert int(matches[0]["qtiles_per_workgroup"]) == pairing
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
