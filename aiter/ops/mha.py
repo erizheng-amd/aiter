@@ -4969,7 +4969,7 @@ def _can_impl_batch_prefill_asm(
         or k.dim() not in (3, 4)
     ):
         return False
-    left, right = (-1 if w >= max_seqlen_k else w for w in window_size)
+    left, right = (-1 if w >= max_seqlen_k else w for w in window_size[:2])
     if causal and max_seqlen_q != 1:
         right = 0
     if left < 0 and right == 0:
@@ -5093,6 +5093,7 @@ def mha_batch_prefill_func(
     if (
         _FLYDSL_AVAILABLE
         and is_linear
+        and not int(os.environ.get("AITER_DISABLE_FLYDSL_BATCH_PREFILL", "0"))
         and not _can_impl_batch_prefill_asm(
             q,
             k,

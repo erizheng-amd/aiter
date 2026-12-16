@@ -147,24 +147,20 @@ def test_optional_page_size_column_is_codegen_compatible(tmp_path):
     assert "static CFG cfg_fmha_batch_prefill" in generated
 
 
-@pytest.mark.parametrize(
-    "q_len,tile,pairing",
-    [(1023, 64, 1), (1024, 64, 1), (1025, 64, 2), (4096, 64, 2), (4097, 256, 2)],
-)
-def test_causal_fp8_schedule_boundaries(q_len, tile, pairing):
+@pytest.mark.parametrize("mask", [0, 2])
+def test_fp8_hd256_page64_rows_have_no_q_length_bound(mask):
     _, rows = _read_manifest(MANIFEST)
     matches = [
         row
         for row in rows
         if row["dtype"] == "fp8bf16"
-        and int(row["mask"]) == 2
+        and int(row["hdim_q"]) == 256
+        and int(row["mask"]) == mask
         and int(row["page_size"]) == 64
-        and int(row["min_seqlen_q"]) <= q_len
-        and (int(row["max_seqlen_q"]) == 0 or q_len <= int(row["max_seqlen_q"]))
     ]
     assert len(matches) == 1
-    assert int(matches[0]["ts_qo"]) == tile
-    assert int(matches[0]["qtiles_per_workgroup"]) == pairing
+    assert int(matches[0]["min_seqlen_q"]) == 0
+    assert int(matches[0]["max_seqlen_q"]) == 0
 
 
 if __name__ == "__main__":

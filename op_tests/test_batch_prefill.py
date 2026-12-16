@@ -1413,11 +1413,6 @@ def test_batch_prefill_static_page_asm(
     ):
         return
     if skip_test_if(
-        qo_len > 2048 and kernel_dtype != "fp8bf16",
-        "long-Q selector probe only applies to overlapping FP8 rows",
-    ):
-        return
-    if skip_test_if(
         get_gpu_arch() != "gfx950",
         "static-page batch-prefill asm is gfx950-only",
     ):
@@ -1650,18 +1645,21 @@ def test_batch_prefill_asm_gate():
         indices=None,
         k_descale=None,
         v_descale=None,
+        causal=True,
         **kw,
     ):
-        return _can_impl_batch_prefill_asm(q, k, v, max_q, sk, causal=True, **kw)
+        return _can_impl_batch_prefill_asm(q, k, v, max_q, sk, causal=causal, **kw)
 
     assert asm(**page128)
     assert asm(**asm_fp8)
+    assert asm(window_size=(-1, -1, 0), **page128)
     assert not asm(return_lse=True, **page128)
     assert not asm(logits_soft_cap=30.0, **page128)
     assert not asm(max_q=1, **page128)
     assert asm(max_q=1, window_size=(-1, 0), **page128)
+    assert asm(max_q=1, window_size=(-1, 0), causal=False, **page128)
     assert asm(max_q=1, window_size=(-1, 0), **asm_fp8)
-    assert not asm(return_lse=True, **asm_fp8)
+    assert asm(return_lse=True, **asm_fp8)
     assert not asm(kv_block_descale=one.expand(sk, hk, 2), **asm_fp8)
 
 
