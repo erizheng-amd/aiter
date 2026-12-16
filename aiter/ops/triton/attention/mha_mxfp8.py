@@ -1,3 +1,26 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+
+"""Host launcher and structural dispatch for gfx1250 MXFP8 MHA forward (Gluon).
+
+This module bridges PyTorch tensors to ``_mha_fwd_subtiled`` in
+``_gluon_kernels/gfx1250/attention/mha_mxfp8.py``:
+
+- **Structural config dispatch** (``get_mha_fwd_config``): reads
+  ``configs/<arch>/gluon/attention/mha/mxfp8.json`` and selects tile geometry,
+  LDS ring depth (2 vs. 3 K/V slots), short-sequence warp pipeline stages, and
+  N-first WMMA scheduling using general geometry rules rather than exact-shape
+  tables.
+- **N-first WMMA layouts** (``get_wmma_layouts``): prepends ``[[0, 1], [0, 2]]``
+  to ``reg_bases`` when N-first is enabled so each wave visits four adjacent
+  16-column fragments within the same 256-VGPR address bank before stepping to
+  the next row tile, reducing ``s_set_vgpr_msb`` bank switches.
+- **256-CU causal grid mapping** (``_build_launch_grid``): chunks four batches
+  with M outer (``CAUSAL_BATCH_CHUNK=4``) whenever a single causal batch
+  under-fills the 256 CUs (``HQ * grid_m <= 128``), removing triangular tail
+  wave imbalance while preserving L2 K/V cache reuse across query tiles.
+"""
+
 import math
 
 import torch
@@ -10,6 +33,10 @@ from aiter.ops.triton._gluon_kernels.gfx1250.attention.mha_mxfp8 import (
 )
 from aiter.ops.triton.utils._triton.arch_info import get_arch
 from aiter.ops.triton.utils.config_utils import load_config_json, resolve_config_dir
+
+# ---------------------------------------------------------------------------
+# Structural config dispatch
+# ---------------------------------------------------------------------------
 
 
 def _match_dispatch_rule(
@@ -55,7 +82,14 @@ def get_mha_fwd_config(
     num_k_heads=None,
     head_dim=None,
 ) -> dict:
-    """Select the tile geometry and its measured WMMA schedule."""
+    """Select the tile geometry and its measured WMMA schedule.
+
+    Merge order (documented in ``aiter/ops/triton/configs/AGENTS.md``):
+    1. Copy the mode default (``default``, ``causal``, or ``causal_unequal_seqs``).
+    2. Merge the first matching rule from ``dispatch`` (if any).
+    3. Apply ``n_first_schedule`` geometry rules when ``_HAS_SCHED_BARRIER`` is
+       true, ``seqlen_k % BLOCK_N == 0``, and ``USE_N_FIRST_SCHEDULE`` is unset.
+    """
     cfg_dir = resolve_config_dir("attention", "MHA", backend="gluon")
     configs = load_config_json(f"{cfg_dir}/mxfp8.json")
     if causal:
@@ -79,7 +113,7 @@ def get_mha_fwd_config(
     rule = configs.get("n_first_schedule", {}).get(geometry, {})
     min_tiles = rule.get("min_kv_tiles", {}).get(str(head_dim))
     if min_tiles is not None:
-        # Bottom-right causal row i sees SK - SQ + i + 1 keys.
+        # Bottom-right causal row i sees SK - SQ + i + 1 keys; average over SQ rows.
         twice_mean_keys = 2 * seqlen_k - (seqlen_q - 1 if causal else 0)
         max_mean = rule.get("max_mean_visible_kv_tiles")
         config["USE_N_FIRST_SCHEDULE"] = seqlen_k >= min_tiles * block_n and (
@@ -88,7 +122,19 @@ def get_mha_fwd_config(
     return config
 
 
+# ---------------------------------------------------------------------------
+# WMMA layouts & 256-CU launch grid
+# ---------------------------------------------------------------------------
+
+
 def get_wmma_layouts(BLOCK_M, head_dim_pow2, num_warps, n_first_schedule=False):
+    """Build transposed 16x16x128 WMMA3 layouts for QK and O accumulators.
+
+    With ``n_first_schedule=True``, prepending ``[[0, 1], [0, 2]]`` to
+    ``reg_bases`` visits four adjacent 16-column fragments before stepping to
+    the next row tile, keeping consecutive WMMAs within the same 256-VGPR
+    address range and reducing ``s_set_vgpr_msb`` bank switches.
+    """
     tiles_per_warp = BLOCK_M // num_warps // 16
     assert tiles_per_warp > 0
     num_warps_log2 = int(math.log2(num_warps))
@@ -96,15 +142,14 @@ def get_wmma_layouts(BLOCK_M, head_dim_pow2, num_warps, n_first_schedule=False):
     base = 1
     warp_bases = []
     reg_bases = []
-    for i in range(tiles_per_warp_log2):
+    for _ in range(tiles_per_warp_log2):
         reg_bases.append([base, 0])
         base *= 2
-    for i in range(num_warps_log2):
+    for _ in range(num_warps_log2):
         warp_bases.append([base, 0])
         base *= 2
 
     if n_first_schedule:
-        # Visit four 16-column fragments before stepping to the next row tile.
         reg_bases = [[0, 1], [0, 2], *reg_bases]
 
     WMMA_LAYOUT_QK = gl.amd.AMDWMMALayout(
@@ -122,6 +167,35 @@ def get_wmma_layouts(BLOCK_M, head_dim_pow2, num_warps, n_first_schedule=False):
         instr_shape=[16, 16, 128],
     )
     return WMMA_LAYOUT_QK, WMMA_LAYOUT_O
+
+
+def _build_launch_grid(
+    batch: int, num_q_heads: int, grid_m: int, causal: bool, short_seq: bool
+) -> tuple[tuple[int, int, int], int]:
+    """Select the launch grid and causal batch-chunk factor for 256-CU gfx1250.
+
+    When one causal batch under-fills the 256 CUs (e.g. B=32, H=8, S=4096 ->
+    128 WGs/batch), chunking four batches with M outer (``CAUSAL_BATCH_CHUNK=4``)
+    fills all 256 CUs symmetrically to eliminate triangular tail imbalance while
+    keeping K/V tiles hot in the 4 MB L2 cache across query blocks.
+    """
+    if (
+        causal
+        and not short_seq
+        and batch >= 4
+        and batch % 4 == 0
+        and grid_m >= 4
+        and num_q_heads * grid_m <= 128
+    ):
+        causal_batch_chunk = 4
+        grid = (num_q_heads, grid_m * causal_batch_chunk, batch // causal_batch_chunk)
+        return grid, causal_batch_chunk
+    return (num_q_heads, grid_m, batch), 1
+
+
+# ---------------------------------------------------------------------------
+# Public entrypoint
+# ---------------------------------------------------------------------------
 
 
 def mha_fwd(
@@ -153,7 +227,6 @@ def mha_fwd(
     Returns:
     o:         same shape as q, dtype bfloat16.
     """
-
     arch = get_arch()
     assert arch in ("gfx1250", "gfx1250-strict"), "Only supported on the gfx1250 family"
 
@@ -218,13 +291,11 @@ def mha_fwd(
     )
     stride_o_z, stride_o_h, stride_o_m, stride_o_d = (o.stride(i) for i in range(4))
 
-    if seqlen_k % 2 == 0 and head_dim == head_dim_pow2:
-        preshuffle_factor_k = 2
-    else:
-        preshuffle_factor_k = 1
+    # Preshuffle pairs two K rows into one wider TDM transfer when SK is even
+    # and head_dim needs no power-of-two padding.
+    preshuffle_factor_k = 2 if (seqlen_k % 2 == 0 and head_dim == head_dim_pow2) else 1
     preshuffle_factor_v = 1
     stride_k_n *= preshuffle_factor_k
-    # stride_v_n *= preshuffle_factor_v
 
     n_first_schedule = config.get("USE_N_FIRST_SCHEDULE", False)
     WMMA_LAYOUT_QK, WMMA_LAYOUT_O = get_wmma_layouts(
@@ -232,26 +303,13 @@ def mha_fwd(
     )
 
     short_seq = triton.cdiv(seqlen_k, BLOCK_N) < 3
-    # Short runs keep the warp pipeline stages unless a tuned shape turns them off.
     use_short_seq_warp_stages = short_seq and config["USE_SHORT_SEQ_WARP_STAGES"]
 
     grid_m = triton.cdiv(seqlen_q, BLOCK_M)
-    # When one causal batch under-fills the 256 CUs (e.g. B=32, H=8, S=4096 ->
-    # 128 WGs/batch), chunk 4 batches with M outer to eliminate tail imbalance
-    # while preserving L2 K/V reuse across query tiles.
-    if (
-        causal
-        and not short_seq
-        and batch >= 4
-        and batch % 4 == 0
-        and grid_m >= 4
-        and num_q_heads * grid_m <= 128
-    ):
-        causal_batch_chunk = 4
-        grid = (num_q_heads, grid_m * causal_batch_chunk, batch // causal_batch_chunk)
-    else:
-        causal_batch_chunk = 1
-        grid = (num_q_heads, grid_m, batch)
+    grid, causal_batch_chunk = _build_launch_grid(
+        batch, num_q_heads, grid_m, causal, short_seq
+    )
+
     _mha_fwd_subtiled[grid](
         q_ptr=q,
         k_ptr=k,
