@@ -406,11 +406,10 @@ _DECSK_COUNTERS: dict = {}
 
 
 def _decsk_counters(device: int, stream: int) -> Tensor:
-    """Arrival words of one (device, stream, capture): eager calls on a stream never
-    overlap, so they share a set. A call counts arrivals one epoch past the value it found
-    (the high half of each 64-bit (tile, wave) word), which needs every count at a multiple of
-    ``DECSK_EPOCH`` when a call starts, and the give-up bits (low half) clear: a set is
-    zeroed when built, only whole calls add to it, and each bit is cleared by its reducer. Every CUDA-graph
+    """Arrival counters of one (device, stream, capture), a 128-byte line per (tile, wave):
+    eager calls on a stream never overlap, so they share a set. Every call adds
+    ``DECSK_EPOCH`` to each counter it uses, which needs every count at a multiple of it when
+    a call starts: a set is zeroed when built and only whole calls add to it. Every CUDA-graph
     capture builds a set of its own, zeroed by that graph's replays, even when the capture
     stream already has an eager set: a graph can replay on another stream, overlapping eager
     calls on the capture stream, and must not share their counters (eager calls and other
