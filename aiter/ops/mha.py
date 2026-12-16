@@ -4981,16 +4981,10 @@ def _can_impl_batch_prefill_asm(
     fp8 = q.dtype in (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
     if fp8 and out is not None and out.dtype != torch.bfloat16:
         return False
-    csv_path = os.path.join(
-        AITER_ASM_DIR, get_gfx_runtime(), "fmha_v3_fwd", "fmha_batch_prefill.csv"
-    )
-    if not os.path.isfile(csv_path):
-        return False
     if fp8:
         dtype = "fp8bf16"
     else:
         dtype = {torch.bfloat16: "bf16", torch.float16: "fp16"}.get(q.dtype)
-    qscale = "pertensor" if q_descale is not None else "no"
     key = (
         dtype,
         q.size(-1),
@@ -4999,8 +4993,22 @@ def _can_impl_batch_prefill_asm(
         1 if k.dim() == 3 else k.size(1),
         "linear",
         "vllm" if block_table is not None else "sglang",
-        qscale,
+        "pertensor" if q_descale is not None else "no",
     )
+    gqa = q.size(1) // k.size(-2)
+    return _batch_prefill_asm_row_accepts(key, max_seqlen_q, return_lse, gqa)
+
+
+# Reads the CSV on the host, so torch.compile can trace the caller.
+@torch.compiler.assume_constant_result
+def _batch_prefill_asm_row_accepts(
+    key: tuple, max_seqlen_q: int, return_lse: bool, gqa: int
+) -> bool:
+    csv_path = os.path.join(
+        AITER_ASM_DIR, get_gfx_runtime(), "fmha_v3_fwd", "fmha_batch_prefill.csv"
+    )
+    if not os.path.isfile(csv_path):
+        return False
     for cfg in load_asm_cfg_csv(csv_path, _BATCH_PREFILL_ASM_CSV_STR_COLS):
         if (
             (
@@ -5018,7 +5026,6 @@ def _can_impl_batch_prefill_asm(
             or (cfg["max_seqlen_q"] > 0 and max_seqlen_q > cfg["max_seqlen_q"])
         ):
             continue
-        gqa = q.size(1) // k.size(-2)
         return (cfg["lse"] or not return_lse) and not (
             cfg["gqa_pow2"] and gqa & (gqa - 1)
         )

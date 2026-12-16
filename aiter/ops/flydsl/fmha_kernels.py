@@ -1017,7 +1017,7 @@ def flydsl_mha_batch_prefill(
     ``hd_v == hd_q``, GQA, causal (bottom-right) or full attention, ``return_lse``, and
     the tanh ``logits_soft_cap``. Returns the output (and the ``[Hq, total_q]``
     natural-log LSE with ``return_lse``), or None for any other option so the caller
-    keeps its CK dispatch. ``mha_batch_prefill_func`` checks the ASM batch-prefill CSV
+    keeps its ASM/CK dispatch. ``mha_batch_prefill_func`` checks the ASM batch-prefill CSV
     before it calls this function. Never raises on an unsupported configuration.
     ``AITER_DISABLE_FLYDSL_BATCH_PREFILL=1`` always returns None.
     """

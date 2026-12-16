@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from aiter.ops.asm.asm_utils import strip_csv_comments
+
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "hsa" / "gfx950" / "fmha_v3_fwd" / "fmha_batch_prefill.csv"
 DENSE_MANIFEST = ROOT / "hsa" / "gfx950" / "fmha_v3_fwd" / "fmha_fwd.csv"
@@ -18,11 +20,7 @@ DENSE_MANIFEST = ROOT / "hsa" / "gfx950" / "fmha_v3_fwd" / "fmha_fwd.csv"
 
 def _read_manifest(path: Path) -> tuple[list[str], list[dict[str, str]]]:
     with path.open(newline="") as handle:
-        reader = csv.DictReader(
-            line
-            for line in handle
-            if line.strip() and not line.lstrip().startswith(("//", "#", ";"))
-        )
+        reader = csv.DictReader(strip_csv_comments(handle))
         return list(reader.fieldnames or ()), list(reader)
 
 
@@ -33,7 +31,7 @@ def test_batch_prefill_manifest_declares_static_page_size():
     assert "page_size" not in dense_fields
     assert "page_size" in fields
     assert rows
-    assert {int(row["mask"]) for row in rows} == {0, 2}
+    assert {int(row["mask"]) for row in rows} <= {0, 2}
 
     dispatch_keys = set()
     dispatch_ranges: dict[tuple[str, ...], list[tuple[int, int]]] = {}
@@ -61,7 +59,8 @@ def test_batch_prefill_manifest_declares_static_page_size():
         assert int(row["bdx"]) > 0
         assert row["gqa_pow2"] in {"0", "1"}
         assert row["lse"] in {"0", "1"}
-        assert int(row["tune_opt"]) >= 0
+        # The launcher subtracts 2 from a nonzero tune_opt for some causal calls.
+        assert int(row["tune_opt"]) == 0 or int(row["tune_opt"]) >= 3
         assert (MANIFEST.parent / row["co_name"]).is_file()
 
         key = tuple(

@@ -20,6 +20,7 @@ from einops import rearrange, repeat
 import aiter
 from aiter import dtypes, per_tensor_quant
 from aiter.jit.utils.chip_info import get_gfx_runtime
+from aiter.ops.asm.asm_utils import strip_csv_comments
 from aiter.test_common import (
     benchmark,
     checkAllclose,
@@ -45,11 +46,7 @@ def get_batch_prefill_asm_cases() -> list[tuple[str, int, int, bool, int, int, i
         / "fmha_batch_prefill.csv"
     )
     with manifest.open(newline="") as handle:
-        rows = csv.DictReader(
-            line
-            for line in handle
-            if line.strip() and not line.lstrip().startswith(("//", "#", ";"))
-        )
+        rows = csv.DictReader(strip_csv_comments(handle))
         cases = set()
         for row in rows:
             hdim_q, hdim_v = int(row["hdim_q"]), int(row["hdim_v"])
@@ -1497,18 +1494,20 @@ def test_batch_prefill_static_page_asm(
         k_input = k_cache_ref.to(dtype)
         v_input = v_cache_ref.to(dtype)
 
-    output = aiter.mha_batch_prefill_func(
-        q_input,
-        k_input.contiguous(),
-        v_input.contiguous(),
-        q_indptr_gpu,
-        kv_indptr_gpu,
-        kv_indices_gpu,
-        int(qo_lens.max().item()),
-        int(kv_lens.max().item()),
-        causal=causal,
-        **kernel_kwargs,
-    )
+    with _count_flydsl_batch_prefill() as served:
+        output = aiter.mha_batch_prefill_func(
+            q_input,
+            k_input.contiguous(),
+            v_input.contiguous(),
+            q_indptr_gpu,
+            kv_indptr_gpu,
+            kv_indices_gpu,
+            int(qo_lens.max().item()),
+            int(kv_lens.max().item()),
+            causal=causal,
+            **kernel_kwargs,
+        )
+    assert served[0] == 0, "FlyDSL served a CSV case"
     if is_input_fp8:
         fp8_threshold = 0.06 if causal and kv_len < qo_len else 0.055
         if head_dim > 128:
@@ -1589,20 +1588,48 @@ def test_batch_prefill_hd128_bf16_page128_asm(
         return_lse=False,
     )
 
-    out = aiter.mha_batch_prefill_func(
-        q,
-        k_cache,
-        v_cache,
-        q_indptr_gpu,
-        kv_indptr_gpu,
-        kv_indices_gpu,
-        max_qo_len,
-        max_kv_len,
-        causal=True,
-        kv_last_page_lens=kv_last_page_len_gpu,
-    )
+    with _count_flydsl_batch_prefill() as served:
+        out = aiter.mha_batch_prefill_func(
+            q,
+            k_cache,
+            v_cache,
+            q_indptr_gpu,
+            kv_indptr_gpu,
+            kv_indices_gpu,
+            max_qo_len,
+            max_kv_len,
+            causal=True,
+            kv_last_page_lens=kv_last_page_len_gpu,
+        )
+    assert served[0] == 0, "FlyDSL served a CSV case"
     rtol, atol = get_tolerances(dtype)
     assert_output_matches_reference(out, q_indptr_cpu, o_ref, rtol, atol)
+
+
+def _batch_prefill_gate_inputs(sq, hq, k, v):
+    """bf16 page-128 K/V and fp8 hd256 page-64 Q/K/V with a power-of-two GQA ratio."""
+    sk, hk, d = k.shape
+    page128 = {
+        "k": k.view(sk // 128, 128, hk, d),
+        "v": v.view(sk // 128, 128, hk, d),
+        "indptr": torch.tensor([0, sk // 128], dtype=torch.int32, device="cuda"),
+        "indices": torch.arange(sk // 128, dtype=torch.int32, device="cuda"),
+        "kv_last_page_lens": torch.tensor([128], dtype=torch.int32, device="cuda"),
+    }
+    one = torch.ones(1, device="cuda")
+    k8 = torch.randn(sk // 64, 64, hk, 256, device="cuda").to(dtypes.fp8)
+    asm_fp8 = {
+        "q": torch.randn(sq, hq, 256, device="cuda").to(dtypes.fp8),
+        "k": k8,
+        "v": k8,
+        "indptr": torch.tensor([0, sk // 64], dtype=torch.int32, device="cuda"),
+        "indices": torch.arange(sk // 64, dtype=torch.int32, device="cuda"),
+        "kv_last_page_lens": torch.tensor([64], dtype=torch.int32, device="cuda"),
+        "q_descale": one,
+        "k_descale": one,
+        "v_descale": one,
+    }
+    return page128, asm_fp8
 
 
 def test_batch_prefill_asm_gate():
@@ -1615,26 +1642,8 @@ def test_batch_prefill_asm_gate():
     q = torch.randn(sq, hq, d, dtype=torch.bfloat16, device="cuda")
     k = torch.randn(sk, hk, d, dtype=torch.bfloat16, device="cuda")
     v = torch.randn_like(k)
-    page128 = {
-        "k": k.view(sk // 128, 128, hk, d),
-        "v": v.view(sk // 128, 128, hk, d),
-        "indptr": torch.tensor([0, sk // 128], dtype=torch.int32, device="cuda"),
-        "indices": torch.arange(sk // 128, dtype=torch.int32, device="cuda"),
-        "kv_last_page_lens": torch.tensor([128], dtype=torch.int32, device="cuda"),
-    }
+    page128, asm_fp8 = _batch_prefill_gate_inputs(sq, hq, k, v)
     one = torch.ones(1, device="cuda")
-    # fp8 hd256 page 64 with a power-of-two GQA ratio.
-    asm_fp8 = {
-        "q": torch.randn(sq, hq, 256, device="cuda").to(dtypes.fp8),
-        "k": torch.randn(sk // 64, 64, hk, 256, device="cuda").to(dtypes.fp8),
-        "indptr": torch.tensor([0, sk // 64], dtype=torch.int32, device="cuda"),
-        "indices": torch.arange(sk // 64, dtype=torch.int32, device="cuda"),
-        "kv_last_page_lens": torch.tensor([64], dtype=torch.int32, device="cuda"),
-        "q_descale": one,
-        "k_descale": one,
-        "v_descale": one,
-    }
-    asm_fp8["v"] = asm_fp8["k"]
 
     def asm(
         q=q,
@@ -3099,28 +3108,10 @@ def test_batch_prefill_flydsl_gate():
         kw = {"softmax_scale": d**-0.5, "causal": True, **kw}
         return flydsl_mha_batch_prefill(q, k, v, cu_q, indptr, indices, sq, max_k, **kw)
 
-    page128 = {
-        "k": k.view(sk // 128, 128, hk, d),
-        "v": v.view(sk // 128, 128, hk, d),
-        "indptr": torch.tensor([0, sk // 128], dtype=torch.int32, device="cuda"),
-        "indices": torch.arange(sk // 128, dtype=torch.int32, device="cuda"),
-        "kv_last_page_lens": torch.tensor([128], dtype=torch.int32, device="cuda"),
-    }
+    page128, asm_fp8 = _batch_prefill_gate_inputs(sq, hq, k, v)
     one = torch.ones(1, device="cuda")
     q8, k8 = q.to(dtypes.fp8), k.to(dtypes.fp8)
     fp8 = {"q": q8, "k": k8, "v": k8, "q_descale": one, "k_descale": one}
-    # fp8 hd256 page 64 with a power-of-two GQA ratio.
-    asm_fp8 = {
-        "q": torch.randn(sq, hq, 256, device="cuda").to(dtypes.fp8),
-        "k": torch.randn(sk // 64, 64, hk, 256, device="cuda").to(dtypes.fp8),
-        "indptr": torch.tensor([0, sk // 64], dtype=torch.int32, device="cuda"),
-        "indices": torch.arange(sk // 64, dtype=torch.int32, device="cuda"),
-        "kv_last_page_lens": torch.tensor([64], dtype=torch.int32, device="cuda"),
-        "q_descale": one,
-        "k_descale": one,
-        "v_descale": one,
-    }
-    asm_fp8["v"] = asm_fp8["k"]
 
     assert gate() is not None, "the FlyDSL gate declined a supported call"
     _, lse = gate(return_lse=True)
