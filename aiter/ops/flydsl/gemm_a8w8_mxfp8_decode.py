@@ -24,10 +24,9 @@ import re
 import torch
 from torch import Tensor
 
+from aiter.aot.flydsl.aot_launch import aot_factory
 from aiter.utility import graph_alloc
 from aiter.utility.graph_alloc import persistent_alloc
-
-from aiter.aot.flydsl.aot_launch import aot_factory
 
 NAME_PREFIX = "flydsl_mxfp8_kw"
 SCALE_GROUP = 32
